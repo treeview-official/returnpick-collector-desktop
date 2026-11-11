@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('collector', {
   selectFolder: () => ipcRenderer.invoke('collector:selectFolder'),
   openFolder: () => ipcRenderer.invoke('collector:openFolder'),
   showBrowser: () => ipcRenderer.invoke('collector:showBrowser'),
+  flushOutbox: () => ipcRenderer.invoke('collector:flushOutbox'),
+  testServer: () => ipcRenderer.invoke('collector:testServer'),
   onChange: callback => {
     const handler = (_event, value) => callback(value);
     ipcRenderer.on('collector:change', handler);

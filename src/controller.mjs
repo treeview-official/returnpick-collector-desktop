@@ -1,51 +1,57 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { powerSaveBlocker } from 'electron';
+import { powerSaveBlocker, safeStorage } from 'electron';
 import { ElectronPage, helpers } from './electron-browser.mjs';
 import * as returns from './engine/browser.mjs';
 import * as goldbox from './engine/goldbox.mjs';
 import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
+import { ServerSync } from './sync.mjs';
+import { SOURCES, LABELS, defaults, validateSettings, SERVER_KEYS } from './settings.mjs';
 
-export const defaults = Object.freeze({ sourceKey: 'returns', intervalMinutes: 60, repeat: false, pauseMs: 3000, scrollPixels: 650 });
-export function validateSettings(value, previous = defaults) {
-  if (!value || typeof value !== 'object') throw new Error('설정 형식이 올바르지 않습니다.');
-  const result = { ...previous };
-  if ('sourceKey' in value) {
-    if (!['returns', 'goldbox', 'specials'].includes(value.sourceKey)) throw new Error('수집할 목록을 선택해주세요.');
-    result.sourceKey = value.sourceKey;
-  }
-  if ('intervalMinutes' in value) {
-    if (![30, 60].includes(value.intervalMinutes)) throw new Error('반복 주기는 30분 또는 1시간입니다.');
-    result.intervalMinutes = value.intervalMinutes;
-  }
-  if ('repeat' in value) result.repeat = value.repeat === true;
-  if ('pauseMs' in value) {
-    if (!Number.isInteger(value.pauseMs) || value.pauseMs < 3000 || value.pauseMs > 10000) throw new Error('수집 간격은 3~10초입니다.');
-    result.pauseMs = value.pauseMs;
-  }
-  return result;
-}
+export { defaults, validateSettings };
 
 export class Collector extends EventEmitter {
-  constructor(profile, outputDir) {
+  constructor(profile, outputDir, version = '') {
     super();
     this.profile = profile;
+    this.version = version;
     fs.mkdirSync(profile, { recursive: true });
     const stored = readJson(path.join(profile, 'settings.json'), {});
     try { this.config = validateSettings(stored); } catch { this.config = { ...defaults }; }
     this.outputDir = typeof stored.outputDir === 'string' && path.isAbsolute(stored.outputDir) ? stored.outputDir : outputDir;
-    this.state = { phase: 'idle', count: 0, actions: 0, lastAction: '수집할 목록을 선택하고 시작해주세요.', logs: [], nextRunAt: null, lastResults: {} };
-    for (const source of ['returns', 'goldbox', 'specials']) {
+    this.token = this.readToken(stored);
+    this.state = { phase: 'idle', count: 0, actions: 0, lastAction: '수집할 목록을 선택하고 시작해주세요.', logs: [], nextRunAt: null, lastResults: {}, currentSource: null };
+    for (const source of SOURCES) {
       const saved = readJson(this.checkpoint(source));
       if (saved) this.state.lastResults[source] = this.summary(saved);
     }
-    this.timer = setInterval(() => this.schedule(), 10000);
+    this.sync = new ServerSync({ profile, log: message => this.log(message),
+      getServer: () => ({ serverUrl: this.config.serverUrl, token: this.token, agent: this.config.agent, enabled: this.config.uploadEnabled }) });
+    this.sync.on('change', () => this.publish());
+    this.timer = setInterval(() => { this.schedule(); this.sync.flush(); }, 10000);
+    this.pollTimer = setInterval(() => this.pollServer(), 60000);
+    this.firstPoll = setTimeout(() => { this.sync.flush(true); this.pollServer(); }, 5000);
+  }
+  // The upload token is encrypted with the Windows user account when available (DPAPI via safeStorage).
+  readToken(stored) {
+    try {
+      if (stored.tokenEnc && safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(stored.tokenEnc, 'base64'));
+    } catch {}
+    return typeof stored.token === 'string' ? stored.token : '';
+  }
+  persist() {
+    const value = { ...this.config, outputDir: this.outputDir };
+    if (this.token) {
+      if (safeStorage.isEncryptionAvailable()) value.tokenEnc = safeStorage.encryptString(this.token).toString('base64');
+      else value.token = this.token;
+    }
+    writeJson(path.join(this.profile, 'settings.json'), value);
   }
   checkpoint(source = this.config.sourceKey) { return path.join(this.profile, 'checkpoints', `${source}.json`); }
   summary(data) { return { count: data.productCount || 0, updatedAt: data.updatedAt, complete: !!data.collectionComplete, resumable: !data.collectionComplete && !!data.products?.length, status: data.status }; }
-  snapshot() { return { ...this.state, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running }; }
+  snapshot() { return { ...this.state, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), tokenSet: !!this.token } }; }
   publish() { this.emit('change', this.snapshot()); }
   log(message) {
     this.state.logs.push({ at: new Date().toISOString(), message });
@@ -55,33 +61,57 @@ export class Collector extends EventEmitter {
     this.publish();
   }
   settings(value) {
-    if (this.running) throw new Error('진행 중인 수집을 중지한 뒤 설정을 변경해주세요.');
+    if (!value || typeof value !== 'object') throw new Error('설정 형식이 올바르지 않습니다.');
+    // Server and auto-run options may change while collecting; list options may not.
+    const serverOnly = Object.keys(value).length > 0 && Object.keys(value).every(key => SERVER_KEYS.includes(key));
+    if (this.running && !serverOnly) throw new Error('진행 중인 수집을 중지한 뒤 설정을 변경해주세요.');
+    if ('token' in value && value.token !== null && (typeof value.token !== 'string' || value.token.length > 300)) throw new Error('업로드 토큰 형식이 올바르지 않습니다.');
     this.config = validateSettings(value, this.config);
+    if (typeof value.token === 'string' && value.token.trim()) this.token = value.token.trim();
+    if (value.token === null) this.token = '';
     if ('outputDir' in value) {
       if (typeof value.outputDir !== 'string' || !path.isAbsolute(value.outputDir)) throw new Error('올바른 저장 폴더가 필요합니다.');
       fs.mkdirSync(value.outputDir, { recursive: true });
       this.outputDir = value.outputDir;
     }
-    writeJson(path.join(this.profile, 'settings.json'), { ...this.config, outputDir: this.outputDir });
+    this.persist();
+    this.emit('settings', this.config);
+    if (serverOnly) {
+      if ('serverUrl' in value || 'token' in value || 'uploadEnabled' in value) { this.sync.flush(true); this.pollServer(); }
+      this.publish();
+      return this.snapshot();
+    }
     this.state.nextRunAt = null;
     this.state.phase = 'idle'; this.state.count = 0; this.state.actions = 0; this.state.startedAt = null; this.state.error = null;
     this.state.lastAction = '수집할 목록을 선택하고 시작해주세요.';
     this.publish();
     return this.snapshot();
   }
-  start(resume = false) {
+  start(resume = false, override = null) {
     if (this.running) throw new Error('이미 수집 중입니다.');
-    const source = this.config.sourceKey;
-    if (resume && !this.state.lastResults[source]?.resumable) throw new Error('이어받을 부분 결과가 없습니다.');
+    const source = override || this.config.sourceKey;
+    if (resume && (source === 'all' || !this.state.lastResults[source]?.resumable)) throw new Error('이어받을 부분 결과가 없습니다.');
     this.stopRequested = false;
     this.state.phase = 'running'; this.state.count = 0; this.state.actions = 0;
     this.state.startedAt = new Date().toISOString();
     this.state.lastAction = resume ? '저장된 결과 이어받는 중' : '목록 브라우저 여는 중';
     this.state.error = null;
-    this.state.nextRunAt = this.config.repeat ? Date.now() + this.config.intervalMinutes * 60000 : null;
-    this.running = this.run(source, resume).finally(() => { this.running = null; this.publish(); });
+    if (!override || this.config.repeat) this.state.nextRunAt = this.config.repeat ? Date.now() + this.config.intervalMinutes * 60000 : null;
+    this.running = this.cycle(source === 'all' ? SOURCES : [source], resume).finally(() => { this.running = null; this.publish(); });
     this.publish();
     return this.snapshot();
+  }
+  async cycle(sources, resume) {
+    const results = [];
+    for (const source of sources) {
+      if (this.stopRequested) break;
+      this.state.currentSource = source;
+      if (sources.length > 1) { this.state.phase = 'running'; this.state.lastAction = `${LABELS[source]} 수집 준비`; this.publish(); }
+      await this.run(source, resume);
+      results.push(`${LABELS[source]} ${this.state.lastResults[source]?.count ?? 0}개(${this.state.phase})`);
+    }
+    this.state.currentSource = null;
+    if (sources.length > 1) this.log(`이번 회차 끝: ${results.join(' · ')}`);
   }
   async run(source, resume) {
     const module = { returns, goldbox, specials }[source];
@@ -92,7 +122,7 @@ export class Collector extends EventEmitter {
     const runId = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_') + '-' + source;
     let job, failure;
     const blocker = powerSaveBlocker.start('prevent-app-suspension');
-    this.log(`${{ returns: '반품마켓', goldbox: '골드박스', specials: '판매자특가 전체 탭' }[source]} ${resume ? '이어 ' : ''}수집을 시작했습니다.`);
+    this.log(`${LABELS[source]} ${resume ? '이어 ' : ''}수집을 시작했습니다.`);
     try {
       job = await module.initialize({
         context: { newPage: async () => {
@@ -129,13 +159,18 @@ export class Collector extends EventEmitter {
           this.state.lastAction = `${data.productCount.toLocaleString()}개 ${data.collectionComplete ? '수집 완료' : '부분 결과 저장'}`;
           this.state.lastFolder = folder;
           this.log(`${this.state.lastAction} · JSON / CSV 저장 완료`);
+          // Queue first (survives restarts and outages), then try to send right away.
+          if (this.sync.configured() && data.productCount > 0) { this.sync.enqueue(source, data); this.sync.flush(true); }
+          if (failure) this.sync.event('error', `${LABELS[source]} 수집 중단: ${failure.message} (${data.productCount}개 부분 저장)`);
         } else {
           this.state.phase = this.stopRequested ? 'partial' : 'error';
           this.state.lastAction = '목록을 열지 못했습니다. 접근 상태와 인터넷 연결을 확인해주세요.';
+          if (!this.stopRequested) this.sync.event('error', `${LABELS[source]} 목록을 열지 못했습니다: ${failure?.message || '알 수 없는 오류'}`);
         }
       } catch (error) {
         this.state.phase = 'error'; this.state.error = error.message;
         this.log(`결과 저장 확인 필요: ${error.message}`);
+        this.sync.event('error', `${LABELS[source]} 결과 저장 실패: ${error.message}`);
       }
       if (this.page && !this.page.isClosed()) await this.page.close();
       this.page = null;
@@ -161,6 +196,34 @@ export class Collector extends EventEmitter {
       this.log('이전 수집이 진행 중이어서 이번 반복을 건너뛰었습니다.');
     } else this.start(false);
   }
+  // Remote requests (Telegram bot / admin API → server queue → this PC). Only the fixed command list runs.
+  async pollServer() {
+    if (this.polling || !this.sync.configured()) return;
+    this.polling = true;
+    try {
+      const commands = await this.sync.poll({ phase: this.state.phase, source: this.state.currentSource || this.config.sourceKey, count: this.state.count,
+        lastAction: this.state.lastAction, nextRunAt: this.state.nextRunAt ? new Date(this.state.nextRunAt).toISOString() : null,
+        repeat: this.config.repeat, version: this.version });
+      for (const command of commands) {
+        let result;
+        try {
+          if (command.command === 'run_now') {
+            const source = [...SOURCES, 'all'].includes(command.source) ? command.source : 'all';
+            if (this.running) result = '이미 수집 중이라 건너뜀';
+            else { this.log(`서버 요청으로 ${LABELS[source]} 수집을 시작합니다.`); this.start(false, source); result = 'started'; }
+          } else if (command.command === 'stop') {
+            this.log('서버 요청으로 수집을 중지합니다.'); this.stop(); result = this.running ? 'stopping' : 'idle';
+          } else if (command.command === 'flush_outbox') {
+            const status = await this.sync.flush(true); result = `남은 업로드 ${status.outbox}건`;
+          } else result = 'unknown command';
+        } catch (error) { result = 'error: ' + error.message; }
+        await this.sync.ack(command.id, result);
+      }
+    } finally { this.polling = false; }
+  }
   showBrowser() { this.page?.show(); }
-  async shutdown() { clearInterval(this.timer); this.stop(); if (this.running) await this.running; }
+  async shutdown() {
+    clearInterval(this.timer); clearInterval(this.pollTimer); clearTimeout(this.firstPoll);
+    this.stop(); if (this.running) await this.running;
+  }
 }

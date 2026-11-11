@@ -1,0 +1,11 @@
+# 아래 내용을 project/returnpick/.htaccess 에 덧붙입니다(Apache). 기존 내용은 지우지 마세요.
+# PHP-CGI/FPM 에서 Authorization 헤더가 사라지지 않게 전달
+SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
+
+<FilesMatch "^(rp-config\.php|rp-config\.sample\.php|rp-lib\.php|schema\.sql|\.htaccess-rp|README-server\.md)$">
+  Require all denied
+</FilesMatch>
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^rp-cache/ - [F,L]
+</IfModule>

@@ -16,7 +16,16 @@ else {
   app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.show(); } });
   await app.whenReady();
   Menu.setApplicationMenu(null);
-  collector = new Collector(app.getPath('userData'), path.join(app.getPath('documents'), 'ReturnPick', 'exports'));
+  collector = new Collector(app.getPath('userData'), path.join(app.getPath('documents'), 'ReturnPick', 'exports'), app.getVersion());
+  const testMode = smoke || probe || collectTest || collectAll;
+  // Windows login → start this app with --autorun. Portable builds run from a temp folder, so register the real EXE.
+  const applyLoginItem = config => {
+    if (!app.isPackaged || testMode) return;
+    const exe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+    app.setLoginItemSettings({ openAtLogin: !!config.autoRun, path: exe, args: ['--autorun'] });
+  };
+  applyLoginItem(collector.config);
+  collector.on('settings', applyLoginItem);
   window = new BrowserWindow({
     width: 1080, height: 820, minWidth: 880, minHeight: 710,
     title: 'ReturnPick Collector', backgroundColor: '#f5f7fb',
@@ -33,6 +42,8 @@ else {
   handle('start', resume => collector.start(resume === true));
   handle('stop', () => collector.stop());
   handle('showBrowser', () => collector.showBrowser());
+  handle('flushOutbox', async () => { await collector.sync.flush(true); return collector.snapshot(); });
+  handle('testServer', async () => { await collector.pollServer(); return collector.snapshot(); });
   handle('openFolder', async () => { fs.mkdirSync(collector.outputDir, { recursive: true }); const error = await shell.openPath(collector.outputDir); if (error) throw new Error(error); });
   handle('selectFolder', async () => {
     if (collector.running) throw new Error('수집을 중지한 뒤 폴더를 변경해주세요.');
@@ -55,6 +66,14 @@ else {
   });
   await window.loadFile(uiPath);
   app.on('window-all-closed', () => app.quit());
+  if (!testMode && collector.config.autoRun) {
+    if (process.argv.includes('--autorun')) window.minimize();
+    // Give Windows networking a moment after login, then begin (repeat schedule follows the 자동 반복 option).
+    setTimeout(() => {
+      if (collector.running) return;
+      try { collector.log('자동 실행: 수집을 시작합니다.'); collector.start(false); } catch (error) { collector.log(`자동 실행 실패: ${error.message}`); }
+    }, 30000);
+  }
   if (collectAll) {
     const source = 'specials', outputDir = path.join(diagnostics, 'full-live-test');
     fs.mkdirSync(outputDir, { recursive: true });

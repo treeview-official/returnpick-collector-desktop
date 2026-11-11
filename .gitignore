@@ -16,3 +16,5 @@ profiles/
 credentials*
 Thumbs.db
 Desktop.ini
+server/returnpick/rp-config.php
+server/returnpick/rp-cache/

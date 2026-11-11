@@ -1,27 +1,54 @@
 const $ = id => document.getElementById(id);
-let state, toastTimer, queue = Promise.resolve();
+let state, toastTimer, queue = Promise.resolve(), serverFormDirty = false;
 const labels = { idle: '준비됨', running: '수집 중', stopping: '저장 준비 중', complete: '수집 완료', partial: '부분 저장', error: '확인 필요' };
+const sourceLabels = { returns: '반품마켓', goldbox: '골드박스', specials: '판매자특가' };
 const time = value => new Date(value).toLocaleTimeString('ko-KR', { hour12: false, hour: '2-digit', minute: '2-digit' });
+function renderServer(server, config) {
+  const status = $('server-status');
+  let text = '설정 전 · 내 PC에만 저장', tone = '';
+  if (server.configured) {
+    if (server.lastUploadError) { text = `업로드 재시도 대기 ${server.outbox}건 · ${server.lastUploadError}`; tone = 'warn'; }
+    else if (server.lastPollError) { text = `서버 연결 확인 필요 · ${server.lastPollError}`; tone = 'warn'; }
+    else {
+      text = [server.lastPollAt ? `연결됨 ${time(server.lastPollAt)}` : '연결 확인 중', server.lastUploadAt ? `마지막 업로드 ${time(server.lastUploadAt)}` : null,
+        server.outbox ? `대기 ${server.outbox}건` : null].filter(Boolean).join(' · ');
+      tone = server.lastPollAt ? 'ok' : '';
+    }
+  } else if (config.serverUrl && !server.tokenSet) text = '업로드 토큰을 입력해주세요';
+  status.textContent = text; status.className = tone; status.title = text;
+  $('save-target').textContent = server.configured ? '내 PC + 서버 DB에 저장' : '내 PC에 저장';
+  if (!serverFormDirty) {
+    $('server-url').value = config.serverUrl || '';
+    $('server-agent').value = config.agent || '';
+    $('server-token').placeholder = server.tokenSet ? '저장됨 (바꿀 때만 입력)' : '서버 rp-config.php 의 ingest_token';
+  }
+  $('server-test').disabled = $('server-flush').disabled = !server.configured;
+}
 function render(next) {
   state = next;
   const { config, busy } = state;
-  const saved = state.lastResults[config.sourceKey];
+  const all = config.sourceKey === 'all';
+  const saved = all ? null : state.lastResults[config.sourceKey];
   document.querySelectorAll('[data-source]').forEach(button => {
-    const selected = button.dataset.source === config.sourceKey;
+    const selected = all || button.dataset.source === config.sourceKey;
     button.classList.toggle('selected', selected); button.setAttribute('aria-pressed', String(selected)); button.disabled = busy;
   });
-  $('repeat').checked = config.repeat; $('interval').value = config.intervalMinutes; $('pause').value = config.pauseMs;
-  for (const id of ['repeat', 'interval', 'pause', 'choose']) $(id).disabled = busy;
-  $('status').textContent = labels[state.phase] || state.phase; $('status').className = 'status ' + state.phase;
+  $('all').checked = all;
+  $('repeat').checked = config.repeat; $('interval').value = config.intervalMinutes; $('pause').value = config.pauseMs; $('autorun').checked = config.autoRun;
+  for (const id of ['all', 'repeat', 'interval', 'pause', 'choose']) $(id).disabled = busy;
+  $('status').textContent = (labels[state.phase] || state.phase) + (busy && state.currentSource ? ` · ${sourceLabels[state.currentSource]}` : '');
+  $('status').className = 'status ' + state.phase;
   $('action').textContent = state.lastAction;
-  $('count').textContent = (state.phase === 'idle' ? saved?.count || 0 : state.count).toLocaleString();
+  $('count').textContent = (state.phase === 'idle' ? (all ? Object.values(state.lastResults).reduce((sum, r) => sum + (r?.count || 0), 0) : saved?.count || 0) : state.count).toLocaleString();
   $('start').disabled = busy; $('stop').disabled = !busy && !state.nextRunAt;
   $('resume').disabled = busy || !saved?.resumable;
   $('browser').disabled = !busy;
   $('activity').classList.toggle('active', busy);
-  $('saved').textContent = saved ? `${time(saved.updatedAt)} · ${saved.complete ? '전체 수집' : '부분 결과'} ${saved.count.toLocaleString()}개` : '이 목록의 기록이 없습니다';
+  $('saved').textContent = all ? Object.entries(state.lastResults).map(([key, r]) => `${sourceLabels[key]} ${r.count.toLocaleString()}`).join(' · ') || '기록 없음'
+    : saved ? `${time(saved.updatedAt)} · ${saved.complete ? '전체 수집' : '부분 결과'} ${saved.count.toLocaleString()}개` : '이 목록의 기록이 없습니다';
   $('folder').textContent = state.outputDir; $('folder').title = state.outputDir;
   $('error').hidden = !state.error; $('error').textContent = state.error || '';
+  renderServer(state.server, config);
   const log = $('logs');
   if (state.logs.length) {
     log.replaceChildren(...state.logs.map(entry => { const p = document.createElement('p'), t = document.createElement('time'); t.textContent = time(entry.at); p.append(t, document.createTextNode(entry.message)); return p; }));
@@ -35,14 +62,26 @@ function updateClocks() {
   $('elapsed').textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.max(0, seconds % 60)).padStart(2, '0')}`;
   $('next').textContent = state.nextRunAt ? time(state.nextRunAt) : '예약 없음';
 }
+function toast(message) {
+  $('toast').textContent = message;
+  $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 5000);
+}
 function action(fn) {
-  queue = queue.then(fn).catch(error => {
-    $('toast').textContent = error.message.replace(/^Error invoking remote method '[^']+': Error: /, '');
-    $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 5000);
-  });
+  queue = queue.then(fn).catch(error => toast(error.message.replace(/^Error invoking remote method '[^']+': Error: /, '')));
 }
 document.querySelectorAll('[data-source]').forEach(button => button.addEventListener('click', () => action(() => window.collector.settings({ sourceKey: button.dataset.source }))));
+$('all').addEventListener('change', () => action(() => window.collector.settings({ sourceKey: $('all').checked ? 'all' : 'returns' })));
 for (const id of ['repeat', 'interval', 'pause']) $(id).addEventListener('change', () => action(() => window.collector.settings({ repeat: $('repeat').checked, intervalMinutes: Number($('interval').value), pauseMs: Number($('pause').value) })));
+$('autorun').addEventListener('change', () => action(() => window.collector.settings({ autoRun: $('autorun').checked })));
+for (const id of ['server-url', 'server-token', 'server-agent']) $(id).addEventListener('input', () => { serverFormDirty = true; });
+$('server-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const value = { serverUrl: $('server-url').value.trim(), agent: $('server-agent').value.trim() || 'home-pc' };
+  if ($('server-token').value.trim()) value.token = $('server-token').value.trim();
+  action(async () => { await window.collector.settings(value); serverFormDirty = false; $('server-token').value = ''; render(await window.collector.state()); toast('서버 설정을 저장했습니다.'); });
+});
+$('server-test').addEventListener('click', () => action(async () => { const next = await window.collector.testServer(); render(next); toast(next.server.lastPollError ? '연결 실패: ' + next.server.lastPollError : '서버 연결 정상'); }));
+$('server-flush').addEventListener('click', () => action(async () => { const next = await window.collector.flushOutbox(); render(next); toast(next.server.outbox ? `아직 ${next.server.outbox}건 대기 중` : '대기 중인 업로드가 없습니다.'); }));
 $('start').addEventListener('click', () => action(() => window.collector.start(false)));
 $('resume').addEventListener('click', () => action(() => window.collector.start(true)));
 $('stop').addEventListener('click', () => action(() => window.collector.stop()));
