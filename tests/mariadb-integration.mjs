@@ -68,7 +68,12 @@ try {
   assert.equal(feed.goldbox.products[1].id,'goldbox:1:2:12');
   assert.equal(feed.specials.count,2);
   await db.put('returns',{...batch(5,55),collectionComplete:false,status:'partial'});
-  assert.equal(await publishCatalogue(inspect,out,rev),rev);
+  assert.notEqual(await publishCatalogue(inspect,out,rev),rev);
+  const merged=JSON.parse(fs.readFileSync(out));
+  assert.equal(merged.products[0].listedPrice,55);
+  assert.equal(merged.updatedOptionCount,2);
+  assert.equal(merged.count,2);
+  assert.equal(merged.collectedAt,newer.finishedAt);
   await db.put('returns',batch(6,500));
   assert.notEqual(await publishCatalogue(inspect,out,rev),rev);
   assert.equal(JSON.parse(fs.readFileSync(out)).products[0].listedPrice,500);

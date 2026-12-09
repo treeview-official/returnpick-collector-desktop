@@ -1,0 +1,19 @@
+--- a/app.js
++++ b/app.js
+@@ -180,6 +180,7 @@
+     let text='';
+     const allEnded=state.source==='goldbox' && state.products.length>0 && state.products.every(p=>!['active','soon'].includes(ReturnPickTime.timer(p.promotionEndAtEstimated).status));
+     if(allEnded) text=`${dayLabel(data.collectedAt)}에 모은 골드박스라 행사 시간이 모두 지났어요. 오늘의 골드박스는 쿠팡에서 확인해 주세요.`;
++    else if(data.updatedOptionCount) text=`${dayLabel(data.latestObservationAt)}까지 옵션 ${won(data.updatedOptionCount)}개의 관측값을 갱신했어요. 나머지는 ${dayLabel(data.collectedAt)} 전체 수집 기준이에요.`;
+     else if(days!=null && days>=1) text=`${dayLabel(data.collectedAt)} 가격이에요(${days}일 전). 구매 전 쿠팡에서 꼭 확인해 주세요.`;
+     note.hidden=!text; $('#fresh-note-text').textContent=text;
+   }
+@@ -818,7 +819,7 @@
+     document.body.classList.toggle('deal-mode',key!=='returns');
+     $$('[data-source]').forEach(button=>{button.classList.toggle('active',button.dataset.source===key);button.setAttribute('aria-pressed',String(button.dataset.source===key));});
+     $('#all-count').textContent=won(state.catalogue.count);$('#category-count').textContent=state.catalogue.categoryCount;
+-    $('#updated-label').textContent=dayLabel(state.catalogue.collectedAt)+' 가격 기준';
++    $('#updated-label').textContent=(state.catalogue.updatedOptionCount ? dayLabel(state.catalogue.latestObservationAt)+' 일부 갱신' : dayLabel(state.catalogue.collectedAt)+' 가격 기준');
+     $$('option[data-gold-sort]').forEach(option=>{option.hidden=key!=='goldbox';option.disabled=key!=='goldbox';});
+     $$('option[data-deal-sort]').forEach(option=>{option.hidden=key==='returns';option.disabled=key==='returns';});
+     if($('#sort-select').selectedOptions[0]?.disabled) { state.sort='source';$('#sort-select').value='source'; }

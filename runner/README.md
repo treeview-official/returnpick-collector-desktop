@@ -37,6 +37,8 @@
 같은 서비스에 쿠팡 파트너스 환경변수 `COUPANG_PARTNERS_ACCESS_KEY`와 `COUPANG_PARTNERS_SECRET_KEY`가 있으면 골드박스 공식 상품 API를 시간당 한 번 조회합니다. 키가 없으면 호출하지 않습니다. 정상 응답은 MariaDB에 저장하고 `data/partners/goldbox/latest.json`에도 최신 사본을 남깁니다. 공식 상품의 식별 단위와 웹에 표시된 옵션의 식별 단위가 다를 수 있어 가격 알림에 자동 합산하지 않습니다.
 ## 사이트 상품 목록 게시
 
-`node runner/catalogue.mjs`는 MariaDB에서 반품마켓·골드박스·판매자특가의 최근 완료 회차를 매분 확인합니다. 각 회차의 상품 수를 확인한 뒤 `RP_CATALOGUE_FILE`(기본 `/published/catalogue.json`)을 한 번에 교체합니다. 부분 수집과 옵션 ID가 없는 공식 API 피드는 별도로 보관합니다. 수집 시각은 원래 값을 유지합니다.
+`node runner/catalogue.mjs`는 MariaDB에서 상품군별 최근 완료본과 그 뒤의 부분 수집을 매분 읽어 `RP_CATALOGUE_FILE`을 한 번에 교체합니다. 전체 완료 시각은 `collectedAt`, 그 뒤 반영한 옵션은 `updatedOptionCount`와 `latestObservationAt`으로 구분합니다. 각 옵션에는 실제 관측 시각이 남습니다. 옵션을 식별할 수 없는 공식 API 기록은 별도로 보관합니다.
+
+운영 PC의 Windows 예약 작업 `ReturnPick Export Sync`는 로그인 중 2분마다 현재 저장 폴더에서 회차별 `products.json`을 찾아 미전송분을 접수합니다. 전송 코드와 사용자 DPAPI로 암호화한 자격 정보는 사용자 LocalAppData의 ReturnPick 아래에 있습니다. `UploadState/last-check.json`에서 마지막 확인 시각·대기 수·오류를 확인할 수 있습니다. 이 작업은 상품 페이지를 열거나 수집기를 실행하지 않습니다.
 
 Synology에서는 `returnpick-catalogue.synology.json`으로 별도 게시 컨테이너를 구성합니다. 웹 사이트에는 게시 폴더만 연결합니다. 운영 사이트의 `catalogue_file`을 새 파일로 지정하면 웹 목록·공유 상세·구매 이동·모바일 앱에서 같은 목록을 사용합니다. 기존 파일은 첫 배포 시 대조와 복구에 사용할 수 있습니다.
