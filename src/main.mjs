@@ -15,13 +15,17 @@ if (smoke || probe || collectTest || collectAll) app.setPath('userData', path.jo
 const configureUpload = process.argv.includes('--configure-upload');
 if (!app.requestSingleInstanceLock()) app.exit(configureUpload ? 2 : 0);
 else if (configureUpload) {
-  // Provision a single Windows user profile from a private stdin pipe.
+  // Packaged Windows GUI executables may not inherit stdin; a one-process
+  // environment variable also allows provisioning without a command-line secret.
   await app.whenReady();
   if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 자격 증명 암호화를 사용할 수 없습니다.');
-  let token = '';
-  for await (const chunk of process.stdin) {
-    token += chunk;
-    if (token.length > 300) throw new Error('잘못된 업로드 토큰');
+  let token = process.env.RETURNPICK_PROVISION_TOKEN || '';
+  delete process.env.RETURNPICK_PROVISION_TOKEN;
+  if (!token) {
+    for await (const chunk of process.stdin) {
+      token += chunk;
+      if (token.length > 300) throw new Error('잘못된 업로드 토큰');
+    }
   }
   token = token.trim();
   if (!/^[A-Za-z0-9_-]{40,128}$/.test(token)) throw new Error('잘못된 업로드 토큰');
