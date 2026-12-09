@@ -66,7 +66,12 @@ export class Collector extends EventEmitter {
     const serverOnly = Object.keys(value).length > 0 && Object.keys(value).every(key => SERVER_KEYS.includes(key));
     if (this.running && !serverOnly) throw new Error('진행 중인 수집을 중지한 뒤 설정을 변경해주세요.');
     if ('token' in value && value.token !== null && (typeof value.token !== 'string' || value.token.length > 300)) throw new Error('업로드 토큰 형식이 올바르지 않습니다.');
-    this.config = validateSettings(value, this.config);
+    const config = validateSettings(value, this.config);
+    if ((value.token || this.token) && !safeStorage.isEncryptionAvailable())
+      throw new Error('업로드 토큰을 저장하려면 Windows 자격 증명 암호화가 필요합니다.');
+    if (config.serverUrl !== this.config.serverUrl && this.token && !value.token && value.token !== null)
+      throw new Error('서버 주소를 바꿀 때는 새 서버의 업로드 토큰을 함께 입력해주세요.');
+    this.config = config;
     if (typeof value.token === 'string' && value.token.trim()) this.token = value.token.trim();
     if (value.token === null) this.token = '';
     if ('outputDir' in value) {
@@ -86,6 +91,21 @@ export class Collector extends EventEmitter {
     this.state.lastAction = '수집할 목록을 선택하고 시작해주세요.';
     this.publish();
     return this.snapshot();
+  }
+  async queueLatest() {
+    if (!this.sync.configured()) throw new Error('서버 연결을 먼저 설정해주세요.');
+    let count = 0;
+    for (const source of SOURCES) {
+      const file = path.join(this.outputDir, source, 'latest-complete.json');
+      if (!fs.existsSync(file)) continue;
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (data.collectionComplete !== true || data.status !== 'complete' || !data.productCount ||
+          data.productCount !== data.products?.length) throw new Error(`${LABELS[source]} 완료본을 확인해주세요.`);
+      this.sync.enqueue(source, data);
+      count++;
+    }
+    await this.sync.flush(true);
+    return count;
   }
   start(resume = false, override = null) {
     if (this.running) throw new Error('이미 수집 중입니다.');

@@ -4,6 +4,12 @@
 
 ## 운영 데이터베이스
 
+### PC에서 HTTPS로 받기
+
+운영 사이트의 `collector/`에 `server/collector/` PHP 파일을 설치합니다. 상위 사이트의 `config.php`가 웹 루트 밖의 쓰기 가능한 `private_dir`을 지정해야 합니다. 이 디렉터리에 서로 다른 업로드용·작업자용 토큰의 SHA-256 해시를 각각 `desktop-upload.sha256`, `desktop-worker.sha256`로 놓습니다. PHP는 인증 후 비공개 대기열에만 씁니다.
+
+작업자 토큰 원문은 NAS 수집기의 데이터 볼륨에 `.desktop-upload-worker`로 놓고 작업자 계정만 읽게 합니다. `returnpick-inbox`가 대기열에서 파일을 가져와 MariaDB 커밋 후 수신 확인을 반환합니다. PC에는 업로드용 토큰만 설정합니다. 설치본과 Git에는 두 토큰을 포함하지 않습니다.
+
 운영 NAS의 `returnpick-db`는 MariaDB 11.4입니다. 수집기는 전용 계정과 공유 소켓으로 연결합니다. MariaDB의 TCP 리스너는 꺼져 있습니다. DB 데이터는 NAS의 `/docker/returnpick-db/storage`에 보관합니다.
 
 - `returnpick.collection_runs`에는 상품군, 수집 시각(UTC), 완료 여부와 수집 건수가 저장됩니다.

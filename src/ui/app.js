@@ -8,6 +8,7 @@ function renderServer(server, config) {
   let text = '설정 전 · 내 PC에만 저장', tone = '';
   if (server.configured) {
     if (server.lastUploadError) { text = `업로드 재시도 대기 ${server.outbox}건 · ${server.lastUploadError}`; tone = 'warn'; }
+    else if (server.awaitingDb) text = `서버 접수됨 · DB 저장 확인 대기 ${server.outbox}건`;
     else if (server.lastPollError) { text = `서버 연결 확인 필요 · ${server.lastPollError}`; tone = 'warn'; }
     else {
       text = [server.lastPollAt ? `연결됨 ${time(server.lastPollAt)}` : '연결 확인 중', server.lastUploadAt ? `마지막 업로드 ${time(server.lastUploadAt)}` : null,
@@ -20,9 +21,9 @@ function renderServer(server, config) {
   if (!serverFormDirty) {
     $('server-url').value = config.serverUrl || '';
     $('server-agent').value = config.agent || '';
-    $('server-token').placeholder = server.tokenSet ? '저장됨 (바꿀 때만 입력)' : '서버 rp-config.php 의 ingest_token';
+    $('server-token').placeholder = server.tokenSet ? '저장됨 (바꿀 때만 입력)' : '서버에서 발급한 업로드 토큰';
   }
-  $('server-test').disabled = $('server-flush').disabled = !server.configured;
+  $('server-test').disabled = $('server-flush').disabled = $('server-latest').disabled = !server.configured;
 }
 function render(next) {
   state = next;
@@ -89,5 +90,9 @@ $('choose').addEventListener('click', () => action(() => window.collector.select
 $('open').addEventListener('click', () => action(() => window.collector.openFolder()));
 $('browser').addEventListener('click', () => action(() => window.collector.showBrowser()));
 window.collector.onChange(render);
+$('server-latest').addEventListener('click', () => action(async () => {
+  const count = await window.collector.queueLatest();
+  toast(count ? `상품군별 최근 완료본 ${count}건을 전송 대기열에 추가했습니다.` : '저장 폴더에 이전 완료본이 없습니다.');
+}));
 action(async () => render(await window.collector.state()));
 setInterval(updateClocks, 1000);

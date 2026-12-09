@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { createHash } from 'node:crypto';
 
 export const RETRY_MINUTES = [1, 2, 5, 10, 30, 60];
 const SOURCES = ['returns', 'goldbox', 'specials'];
@@ -31,6 +32,7 @@ export class ServerSync extends EventEmitter {
     fs.mkdirSync(this.outboxDir, { recursive: true });
     this.getServer = getServer; this.log = log; this.fetch = fetchImpl; this.now = now; this.timeoutMs = timeoutMs;
     this.failures = 0; this.nextAttemptAt = 0;
+    this.pendingReceipt = null;
     this.lastUploadAt = null; this.lastUploadError = null; this.lastPollAt = null; this.lastPollError = null;
   }
   configured() { const s = this.getServer(); return !!(s.enabled !== false && s.serverUrl && s.token); }
@@ -38,7 +40,7 @@ export class ServerSync extends EventEmitter {
     try { return fs.readdirSync(this.outboxDir).filter(name => name.endsWith('.json.gz')).sort(); } catch { return []; }
   }
   status() {
-    return { configured: this.configured(), outbox: this.pending().length, failures: this.failures,
+    return { configured: this.configured(), outbox: this.pending().length, awaitingDb: !!this.pendingReceipt, failures: this.failures,
       nextAttemptAt: this.nextAttemptAt || null, lastUploadAt: this.lastUploadAt, lastUploadError: this.lastUploadError,
       lastPollAt: this.lastPollAt, lastPollError: this.lastPollError };
   }
@@ -60,13 +62,14 @@ export class ServerSync extends EventEmitter {
   async request(file, query, body, gzip = false) {
     const server = this.getServer();
     const response = await this.fetch(endpoint(server.serverUrl, file, query), {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       headers: { 'Authorization': `Bearer ${server.token}`, 'X-RP-Token': server.token, 'Content-Type': 'application/json',
         ...(gzip ? { 'Content-Encoding': 'gzip' } : {}), 'User-Agent': 'ReturnPick-Collector' },
       body, signal: AbortSignal.timeout(this.timeoutMs),
     });
     let json = null;
     try { json = await response.json(); } catch {}
+    if (response.status === 202 && json?.pending === true && /^[a-f0-9]{64}$/.test(json.receipt)) return json;
     if (!response.ok || !json?.ok) {
       const error = new Error(`서버 응답 ${response.status}${json?.error ? ' · ' + json.error : ''}`);
       error.status = response.status;
@@ -84,13 +87,29 @@ export class ServerSync extends EventEmitter {
       for (const name of this.pending()) {
         const file = path.join(this.outboxDir, name);
         try {
-          const result = await this.request('rp-ingest.php', '', fs.readFileSync(file), true);
+          const payload=fs.readFileSync(file);
+          const id=createHash('sha256').update(payload).digest('hex');
+          let result;
+          if (this.pendingReceipt === id)
+            result=await this.request('rp-ingest.php','receipt='+id,'{}');
+          if (!result || result.missing)
+            result=await this.request('rp-ingest.php','',payload,true);
+          if (result.pending && result.receipt===id) {
+            this.pendingReceipt=id;
+            this.lastUploadError=null;
+            this.nextAttemptAt=this.now()+30000;
+            break;
+          }
+          if (!result.ok || !SOURCES.includes(result.source) || !Number.isSafeInteger(result.saved) || result.saved<1)
+            throw Error('DB 저장 확인 응답을 기다리는 중입니다.');
+          this.pendingReceipt=null;
           fs.rmSync(file, { force: true });
           this.failures = 0; this.nextAttemptAt = 0;
           this.lastUploadAt = new Date(this.now()).toISOString(); this.lastUploadError = null;
-          this.log(`서버 업로드 완료 · ${result.source} ${Number(result.saved).toLocaleString()}개`);
+          this.log(`서버 DB 저장 확인 · ${result.source} ${Number(result.saved).toLocaleString()}개`);
         } catch (error) {
-          if (error.status >= 400 && error.status < 500 && ![401, 408, 429].includes(error.status)) {
+          if ([400,413,422].includes(error.status)) {
+            this.pendingReceipt = null;
             fs.mkdirSync(this.rejectedDir, { recursive: true });
             fs.renameSync(file, path.join(this.rejectedDir, name));
             this.lastUploadError = `서버가 거부해 보류함: ${error.message}`;

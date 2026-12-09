@@ -5,10 +5,35 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { ServerSync, endpoint, validServerUrl, RETRY_MINUTES } from '../src/sync.mjs';
 import { validateSettings, defaults } from '../src/settings.mjs';
 
 const TOKEN = 'test-token-0123456789abcdef0123456789';
+test('keeps a NAS upload until MariaDB acknowledges the receipt', async () => {
+  const profile = tempProfile();
+  const calls = [];
+  let id;
+  const sync = new ServerSync({ profile, getServer: () => ({serverUrl:'https://example.org/',token:TOKEN}),
+    fetchImpl: async (url, opts) => {
+      calls.push(url);
+      if (calls.length === 1) {
+        id = createHash('sha256').update(opts.body).digest('hex');
+        return Response.json({ok:false,pending:true,receipt:id},{status:202});
+      }
+      assert.equal(new URL(url).searchParams.get('receipt'), id);
+      return Response.json({ok:true,source:'returns',saved:1});
+    } });
+  try {
+    sync.enqueue('returns', run);
+    const pending = await sync.flush(true);
+    assert.equal(pending.awaitingDb, true);
+    assert.equal(pending.outbox, 1);
+    assert.equal(pending.lastUploadAt, null);
+    assert.equal((await sync.flush(true)).outbox, 0);
+    assert.equal(calls.length, 2);
+  } finally { fs.rmSync(profile,{recursive:true,force:true}); }
+});
 async function withServer(handler, fn) {
   const requests = [];
   const server = http.createServer((req, res) => {

@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('collector', {
   state: () => ipcRenderer.invoke('collector:state'),
+  queueLatest: () => ipcRenderer.invoke('collector:queueLatest'),
   settings: value => ipcRenderer.invoke('collector:settings', value),
   start: resume => ipcRenderer.invoke('collector:start', resume === true),
   stop: () => ipcRenderer.invoke('collector:stop'),

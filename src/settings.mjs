@@ -4,10 +4,11 @@ import { validServerUrl } from './sync.mjs';
 export const SOURCES = ['returns', 'goldbox', 'specials'];
 export const LABELS = { returns: '반품마켓', goldbox: '골드박스', specials: '판매자특가 전체 탭', all: '3개 목록' };
 export const INTERVALS = [30, 60, 120, 180];
+export const PRODUCTION_UPLOAD = 'https://todaykeywords.kr/project/returnpick/collector/';
 // Options that may change while a collection is running.
 export const SERVER_KEYS = ['serverUrl', 'token', 'agent', 'uploadEnabled', 'autoRun'];
 export const defaults = Object.freeze({ sourceKey: 'returns', intervalMinutes: 60, repeat: false, pauseMs: 3000, scrollPixels: 650,
-  autoRun: false, serverUrl: '', agent: 'home-pc', uploadEnabled: true });
+  autoRun: false, serverUrl: PRODUCTION_UPLOAD, agent: 'home-pc', uploadEnabled: true });
 
 export function validateSettings(value, previous = defaults) {
   if (!value || typeof value !== 'object') throw new Error('설정 형식이 올바르지 않습니다.');

@@ -6,6 +6,7 @@ import { publishable } from './policy.mjs';
 import { pollGoldbox } from './partners.mjs';
 import { database } from './database.mjs';
 import { backfill } from './backfill.mjs';
+import { receiveDesktopUpload } from './desktop-uploads.mjs';
 import { writeJson } from '../src/storage.mjs';
 import { SOURCE_URL as returns } from '../src/engine/browser.mjs';
 import { SOURCE_URL as goldbox } from '../src/engine/goldbox.mjs';
@@ -59,6 +60,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       console.error('MariaDB 대기', e.code || e.message);
       if (once) { process.exitCode=2; break; }
       await sleep(60000); continue;
+    }
+    const workerKey=path.join(root,'.desktop-upload-worker');
+    if (fs.existsSync(workerKey)) {
+      try {
+        const token=fs.readFileSync(workerKey,'utf8').trim();
+        for (let n=0;n<12;n++) if (!await receiveDesktopUpload(db,token)) break;
+      } catch(e) { console.error('Desktop upload waiting',e.message); }
     }
     for (const source of Object.keys(urls)) {
       let status;

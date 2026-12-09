@@ -57,6 +57,17 @@ function observation(row,info,order) {
     price(row.listedOriginalPrice), JSON.stringify({ ...row, order: row.order ?? order })];
 }
 
+export function validateBatch(source, data) {
+  const info=batchInfo(source,data);
+  const keys=new Set();
+  for (const row of data.products) {
+    const [key]=observation(row,info);
+    if (keys.has(key)) throw Error('동일 회차에 중복된 상품 식별값');
+    keys.add(key);
+  }
+  return info;
+}
+
 export function connectionPool(root) {
   const mysql = require(fs.existsSync(new URL('./mysql-driver.cjs',import.meta.url)) ? './mysql-driver.cjs' : 'mysql2/promise');
   const host = process.env.RP_DB_HOST;
@@ -105,13 +116,7 @@ export function database(root) {
   const spool=path.join(root,'pending-db');
   fs.mkdirSync(spool,{recursive:true});
   async function save(source,data) {
-    const info=batchInfo(source,data);
-    const keys=new Set();
-    for (const row of data.products) {
-      const [key]=observation(row,info);
-      if (keys.has(key)) throw Error('동일 회차에 중복된 상품 식별값');
-      keys.add(key);
-    }
+    const info=validateBatch(source,data);
     const id=createHash('sha256').update(JSON.stringify([source,info.finished,info.complete])).digest('hex');
     const file=path.join(spool,id+'.json');
     const temp=file+'.'+randomUUID()+'.tmp';

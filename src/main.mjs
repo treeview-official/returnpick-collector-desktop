@@ -1,8 +1,10 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, Menu } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, Menu, safeStorage } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Collector } from './controller.mjs';
+import { PRODUCTION_UPLOAD } from './settings.mjs';
+import { writeJson } from './storage.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const smoke = process.argv.includes('--smoke-test');
@@ -10,7 +12,30 @@ const probe = process.argv.includes('--probe-list');
 const collectTest = process.argv.includes('--collect-test');
 const collectAll = process.argv.includes('--collect-all');
 if (smoke || probe || collectTest || collectAll) app.setPath('userData', path.join(app.getPath('temp'), `returnpick-electron-test-${process.pid}`));
-if (!app.requestSingleInstanceLock()) app.quit();
+const configureUpload = process.argv.includes('--configure-upload');
+if (!app.requestSingleInstanceLock()) app.exit(configureUpload ? 2 : 0);
+else if (configureUpload) {
+  // Provision a single Windows user profile from a private stdin pipe.
+  await app.whenReady();
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 자격 증명 암호화를 사용할 수 없습니다.');
+  let token = '';
+  for await (const chunk of process.stdin) {
+    token += chunk;
+    if (token.length > 300) throw new Error('잘못된 업로드 토큰');
+  }
+  token = token.trim();
+  if (!/^[A-Za-z0-9_-]{40,128}$/.test(token)) throw new Error('잘못된 업로드 토큰');
+  const file = path.join(app.getPath('userData'), 'settings.json');
+  const settings = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  if (settings.serverUrl && settings.serverUrl !== PRODUCTION_UPLOAD && (settings.tokenEnc || settings.token))
+    throw new Error('기존 서버 연결 설정을 확인해주세요.');
+  settings.serverUrl = PRODUCTION_UPLOAD;
+  settings.uploadEnabled = true;
+  settings.tokenEnc = safeStorage.encryptString(token).toString('base64');
+  delete settings.token;
+  writeJson(file, settings);
+  app.exit(0);
+}
 else {
   let window, collector, closing = false;
   app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.show(); } });
@@ -38,6 +63,7 @@ else {
   };
   const handle = (name, fn) => ipcMain.handle('collector:' + name, async (event, ...args) => { trusted(event); return fn(...args); });
   handle('state', () => collector.snapshot());
+  handle('queueLatest', () => collector.queueLatest());
   handle('settings', value => collector.settings(value));
   handle('start', resume => collector.start(resume === true));
   handle('stop', () => collector.stop());
