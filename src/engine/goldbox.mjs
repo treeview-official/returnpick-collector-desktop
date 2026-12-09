@@ -9,7 +9,7 @@ async function guardDetails(job) {
   if(job.guardOptimized) return;
   // Keep ordinary listing/image requests out of the routing round trip.
   await job.page.unroute('**/*');
-  await job.page.route(detailPattern,route=>route.request().isNavigationRequest() ? route.abort() : route.continue());
+  await job.page.route(detailPattern,route=>route.request().isNavigationRequest() ? route.abort() : route.fallback());
   job.guardOptimized=true;
 }
 async function prepareDesktop(job) {

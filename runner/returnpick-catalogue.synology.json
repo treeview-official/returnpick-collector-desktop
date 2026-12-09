@@ -1,0 +1,47 @@
+{
+  "image": "node:24-bookworm-slim",
+  "name": "returnpick-catalogue",
+  "cmd": "node /app/runner/catalogue.mjs",
+  "entrypoint": "docker-entrypoint.sh",
+  "enable_restart_policy": true,
+  "privileged": false,
+  "enable_service_portal": false,
+  "use_host_network": false,
+  "network": [
+    {
+      "name": "bridge",
+      "driver": "bridge"
+    }
+  ],
+  "port_bindings": [],
+  "volume_bindings": [
+    {
+      "host_volume_file": "/docker/returnpick-collector/app",
+      "mount_point": "/app",
+      "type": "ro"
+    },
+    {
+      "host_volume_file": "/docker/returnpick-collector/data/db-socket",
+      "mount_point": "/data/db-socket",
+      "type": "ro"
+    },
+    {
+      "host_volume_file": "/docker/returnpick-collector/data/.mariadb-password",
+      "mount_point": "/data/.mariadb-password",
+      "type": "ro"
+    },
+    {
+      "host_volume_file": "/web/project/returnpick/data/db-catalogue",
+      "mount_point": "/published",
+      "type": "rw"
+    }
+  ],
+  "env_variables": [
+    {
+      "key": "RP_DATA",
+      "value": "/data"
+    }
+  ],
+  "memory_limit": 134217728,
+  "version": 2
+}

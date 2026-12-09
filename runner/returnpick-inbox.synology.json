@@ -1,0 +1,37 @@
+{
+  "image": "node:24-bookworm-slim",
+  "name": "returnpick-inbox",
+  "cmd": "node /app/runner/inbox.mjs",
+  "entrypoint": "docker-entrypoint.sh",
+  "enable_restart_policy": true,
+  "privileged": false,
+  "enable_service_portal": false,
+  "use_host_network": false,
+  "network": [
+    {
+      "name": "bridge",
+      "driver": "bridge"
+    }
+  ],
+  "port_bindings": [],
+  "volume_bindings": [
+    {
+      "host_volume_file": "/docker/returnpick-collector/app",
+      "mount_point": "/app",
+      "type": "ro"
+    },
+    {
+      "host_volume_file": "/docker/returnpick-collector/data",
+      "mount_point": "/data",
+      "type": "rw"
+    }
+  ],
+  "env_variables": [
+    {
+      "key": "RP_DATA",
+      "value": "/data"
+    }
+  ],
+  "memory_limit": 134217728,
+  "version": 2
+}

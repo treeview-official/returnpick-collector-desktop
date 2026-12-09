@@ -6,6 +6,9 @@ release/
 .env.*
 !.env.example
 data/
+collector-data/
+.secrets/
+runner/mysql-driver.cjs
 exports/
 profiles/
 *.sqlite*

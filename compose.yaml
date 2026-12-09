@@ -1,0 +1,44 @@
+name: returnpick-collector
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    command: ["mariadbd","--skip-networking","--socket=/run/returnpick/db.sock"]
+    environment:
+      MARIADB_DATABASE: returnpick
+      MARIADB_USER: rp_ingest
+      MARIADB_PASSWORD_FILE: /run/secrets/db_user
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_root
+      MARIADB_ROOT_HOST: localhost
+    volumes:
+      - database:/var/lib/mysql
+      - socket:/run/returnpick
+    secrets: [db_user, db_root]
+  collector:
+    build:
+      context: .
+      dockerfile: runner/Dockerfile
+    init: true
+    restart: unless-stopped
+    shm_size: 512m
+    security_opt:
+      - seccomp=./runner/seccomp_profile.json
+    environment:
+      RP_DB_PASSWORD_FILE: /run/secrets/db_user
+      RP_SOURCES: ${RP_SOURCES:-returns,goldbox,specials}
+      RP_SERVER_URL: ${RP_SERVER_URL:-}
+      RP_INGEST_TOKEN: ${RP_INGEST_TOKEN:-}
+    volumes:
+      - records:/data
+      - socket:/data/db-socket
+    secrets: [db_user]
+    depends_on: [db]
+volumes:
+  records:
+  database:
+  socket:
+secrets:
+  db_user:
+    file: .secrets/db_user
+  db_root:
+    file: .secrets/db_root

@@ -193,7 +193,7 @@ export async function initialize({ context, config, helpers, checkpointFile, run
   await job.page.route('**/*', route => {
     const request = route.request();
     if (request.isNavigationRequest() && request.frame() === job.page.mainFrame() && new URL(request.url()).pathname.startsWith('/vp/products/')) return route.abort();
-    return route.continue();
+    return route.fallback();
   });
   await job.page.goto(SOURCE_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await helpers.waitForPageLoad({ page: job.page, timeout: 8000 });

@@ -184,7 +184,7 @@ export async function initialize({ context, config, helpers, checkpointFile, run
     }
     tab(job, '전체').responses = 0;
     attach(job);
-    await job.page.route(/^https:\/\/(?:www|trip)\.coupang\.com\/(?:vp|tp)\/products\//, route => route.request().isNavigationRequest() ? route.abort() : route.continue());
+    await job.page.route(/^https:\/\/(?:www|trip)\.coupang\.com\/(?:vp|tp)\/products\//, route => route.request().isNavigationRequest() ? route.abort() : route.fallback());
     await job.page.setViewportSize({ width: 1600, height: 1000 });
     await job.page.goto(SOURCE_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await wait(job); await feedback(job); await drain(job);

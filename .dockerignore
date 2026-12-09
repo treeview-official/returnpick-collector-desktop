@@ -1,0 +1,9 @@
+**
+!runner/
+!runner/package*.json
+!runner/Dockerfile
+!runner/*.mjs
+!src/
+!src/*.mjs
+!src/engine/
+!src/engine/*.mjs

@@ -1,0 +1,5 @@
+[mariadbd]
+skip-networking
+socket=/run/returnpick/db.sock
+innodb_buffer_pool_size=64M
+max_connections=16

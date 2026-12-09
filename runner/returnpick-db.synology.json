@@ -1,0 +1,68 @@
+{
+  "image": "mariadb:11.4",
+  "name": "returnpick-db",
+  "cmd": "mariadbd",
+  "entrypoint": "docker-entrypoint.sh",
+  "enable_restart_policy": true,
+  "privileged": false,
+  "enable_service_portal": false,
+  "use_host_network": false,
+  "network": [
+    {
+      "name": "bridge",
+      "driver": "bridge"
+    }
+  ],
+  "port_bindings": [],
+  "volume_bindings": [
+    {
+      "host_volume_file": "/docker/returnpick-db/storage",
+      "mount_point": "/var/lib/mysql",
+      "type": "rw"
+    },
+    {
+      "host_volume_file": "/docker/returnpick-collector/data/db-socket",
+      "mount_point": "/run/returnpick",
+      "type": "rw"
+    },
+    {
+      "host_volume_file": "/docker/returnpick-db/private/admin",
+      "mount_point": "/run/secrets/rp-root",
+      "type": "ro"
+    },
+    {
+      "host_volume_file": "/docker/returnpick-db/private/ingest",
+      "mount_point": "/run/secrets/rp-user",
+      "type": "ro"
+    },
+    {
+      "host_volume_file": "/docker/returnpick-db/returnpick.cnf",
+      "mount_point": "/etc/mysql/conf.d/returnpick.cnf",
+      "type": "ro"
+    }
+  ],
+  "env_variables": [
+    {
+      "key": "MARIADB_DATABASE",
+      "value": "returnpick"
+    },
+    {
+      "key": "MARIADB_USER",
+      "value": "rp_ingest"
+    },
+    {
+      "key": "MARIADB_PASSWORD_FILE",
+      "value": "/run/secrets/rp-user"
+    },
+    {
+      "key": "MARIADB_ROOT_PASSWORD_FILE",
+      "value": "/run/secrets/rp-root"
+    },
+    {
+      "key": "MARIADB_ROOT_HOST",
+      "value": "localhost"
+    }
+  ],
+  "memory_limit": 402653184,
+  "version": 2
+}
