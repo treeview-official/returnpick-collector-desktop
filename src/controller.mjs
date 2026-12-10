@@ -9,6 +9,7 @@ import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
 import { ServerSync } from './sync.mjs';
 import { SOURCES, LABELS, defaults, validateSettings, SERVER_KEYS } from './settings.mjs';
+import { runRegisteredCheck, registeredStatus, uploadGate } from './registered-stage.mjs';
 
 export { defaults, validateSettings };
 
@@ -27,6 +28,7 @@ export class Collector extends EventEmitter {
       const saved = readJson(this.checkpoint(source));
       if (saved) this.state.lastResults[source] = this.summary(saved);
     }
+    try { this.state.registered = registeredStatus(profile); } catch { this.state.registered = { cooldown: null, lastRun: null }; }
     this.sync = new ServerSync({ profile, log: message => this.log(message),
       getServer: () => ({ serverUrl: this.config.serverUrl, token: this.token, agent: this.config.agent, enabled: this.config.uploadEnabled }) });
     this.sync.on('change', () => this.publish());
@@ -132,6 +134,72 @@ export class Collector extends EventEmitter {
     }
     this.state.currentSource = null;
     if (sources.length > 1) this.log(`이번 회차 끝: ${results.join(' · ')}`);
+    // Optional 4th step (off by default): re-check a few already registered links after the selected lists.
+    if (!resume && this.config.checkRegisteredPrices === true && !this.stopRequested) {
+      const { phase, lastAction, count } = this.state;
+      this.state.phase = 'running';
+      await this.registeredStep('auto');
+      // The list results stay the headline status of this run (the stage summary is in state.registered and the log).
+      Object.assign(this.state, { phase, lastAction, count });
+    }
+  }
+  // Manual stage-4 run (IPC). Returns right away like start(); the round runs in this.running so stop/close/schedule see it.
+  async checkRegistered() {
+    if (this.running) throw new Error('이미 수집 중입니다.');
+    this.stopRequested = false;
+    this.state.phase = 'running'; this.state.count = 0; this.state.actions = 0;
+    this.state.startedAt = new Date().toISOString();
+    this.state.lastAction = '등록 링크 가격 점검 준비';
+    this.state.error = null;
+    this.running = this.registeredStep('manual').finally(() => { this.running = null; this.state.currentSource = null; this.publish(); });
+    this.publish();
+    return this.snapshot();
+  }
+  // Upload of this batch type stays off until the server says it understands it (sync.capabilities), the user
+  // enabled uploads and a token is stored. Otherwise results are kept locally only.
+  registeredUploadAllowed() {
+    return uploadGate({ uploadEnabled: this.config.uploadEnabled, token: this.token, configured: this.sync.configured(), capabilities: this.sync.capabilities });
+  }
+  async registeredStep(trigger) {
+    this.state.currentSource = 'registered';
+    this.state.lastAction = '등록 링크 가격 점검 준비';
+    this.publish();
+    let blocker = null, summary = null;
+    try {
+      const price = await import('./registered-price.mjs');
+      const browser = await import('./registered-browser.mjs');
+      blocker = powerSaveBlocker.start('prevent-app-suspension');
+      const upload = this.registeredUploadAllowed() ? (market, batch) => this.sync.enqueue(market, batch) : null;
+      summary = await runRegisteredCheck({
+        profile: this.profile, outputDir: this.outputDir, price, trigger, upload,
+        openInspector: () => browser.createInspector({ inspectDocument: price.inspectDocument }),
+        gapMs: Math.max(3000, this.config.pauseMs || 3000),
+        shouldStop: () => !!this.stopRequested,
+        log: message => this.log(message),
+        onProgress: progress => {
+          this.state.count = progress.checked; this.state.actions = progress.checked;
+          this.state.lastAction = `등록 링크 가격 점검 · ${progress.message}`;
+          this.state.registered = { ...this.state.registered, current: progress };
+          this.publish();
+        },
+      });
+      if (summary.queued) this.sync.flush(true);
+      if (trigger === 'manual') {
+        this.state.phase = summary.cancelled ? 'partial' : summary.blocked || (summary.errors && !summary.changed && !summary.confirmed) ? 'error' : 'complete';
+        this.state.lastAction = `등록 링크 가격 점검 · ${summary.message}`;
+        this.state.count = summary.checked;
+        if (summary.blocked) this.state.error = `접근 제한으로 ${summary.cooldownUntil}까지 가격 점검을 쉽니다.`;
+      }
+    } catch (error) {
+      this.log(`등록 링크 가격 점검 중단: ${error.message}`);
+      if (trigger === 'manual') { this.state.phase = 'error'; this.state.error = error.message; this.state.lastAction = '등록 링크 가격 점검을 마치지 못했습니다.'; }
+    } finally {
+      if (blocker !== null && powerSaveBlocker.isStarted(blocker)) powerSaveBlocker.stop(blocker);
+      try { this.state.registered = registeredStatus(this.profile); } catch {}
+      this.state.currentSource = null;
+      this.publish();
+    }
+    return summary;
   }
   async run(source, resume) {
     const module = { returns, goldbox, specials }[source];

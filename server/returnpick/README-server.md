@@ -52,3 +52,9 @@ curl -H "Authorization: Bearer <admin_token>" https://todaykeywords.kr/project/r
 ```
 
 명령: `run_now`(source: all / returns / goldbox / specials), `stop`, `flush_outbox`.
+
+## 등록 링크 재점검 결과(1.4, 선택)
+
+가격 점검은 토큰 없이 PC에 저장할 수 있습니다. 이 독립 PHP 서버에도 반영하려면 `rp-registered-prices.php`와 같은 버전의 `rp-agent.php`를 함께 설치한 다음, 비공개 `rp-config.php`에 `registered_price_checks => true`를 설정하세요. 기존 NAS 큐/일반 목록 수신기는 대상이 아닙니다. 앱은 인증된 서버가 별도 가격 점검 수신을 지원한다고 알릴 때만 그 전용 경로에 보냅니다.
+
+등록된 활성 옵션의 상품·item·vendor 및 직전 관측 시각과 가격이 일치할 때만, 행 잠금과 트랜잭션 안에서 확인된 가격과 관측 시각을 갱신합니다. 새로운 행을 추가하지 않으며 카테고리, 재고, 제휴 링크, 정렬 순서와 전체 수집 회차를 바꾸지 않습니다. 그사이 목록 수집이 먼저 갱신한 행이나 이미 반영한 행은 건너뜁니다. 쿠폰 표시가만 확인된 결과는 항상 로컬 기록이며 서버 가격에 쓰지 않습니다.

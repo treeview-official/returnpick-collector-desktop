@@ -31,7 +31,9 @@ if ($action === 'poll') {
     }
     $pdo->commit();
     foreach ($commands as &$c) $c['id'] = (int)$c['id'];
-    rp_json(200, ['ok' => true, 'serverTime' => rp_iso($now), 'commands' => $commands]);
+    $priceCap = (rp_config()['registered_price_checks'] ?? false) === true && is_file(__DIR__ . '/rp-registered-prices.php');
+    rp_json(200, ['ok' => true, 'serverTime' => rp_iso($now), 'commands' => $commands,
+        'capabilities' => $priceCap ? ['registered_price_check_v1'] : []]);
 }
 
 if ($action === 'ack') {
