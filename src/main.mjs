@@ -149,6 +149,29 @@ else {
         return { bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
       })()`);
       if (!result.bridge || !result.registeredControls || !result.registeredDefaultOff || !result.specials || !result.nodeBlocked || result.overflow) throw new Error(JSON.stringify(result));
+      // Exercise the actual renderer in the temporary profile. Never open a market, provision a token or send an upload.
+      const preview = await collector.settings({ sourceKey: 'all', checkRegisteredPrices: true });
+      if (preview.server.configured) throw Error('격리 프로필에 서버 설정이 있습니다.');
+      const stageUi = await window.webContents.executeJavaScript(`(async () => {
+        const base = await window.collector.state(); render(base);
+        const cards = [...document.querySelectorAll('#stage-flow [data-stage]')];
+        const order = cards.map(card => card.dataset.stage).join(',');
+        const missingHint = !document.getElementById('server-required').hidden;
+        const prior = {market:'returns',status:'confirmed',message:'fixture'}, current = {market:'goldbox',status:'waiting',message:'fixture'};
+        render({...base,busy:true,currentSource:'goldbox',stageUpload:current,stageHistory:{returns:prior,goldbox:current}});
+        const waitLocks = document.getElementById('start').disabled && !document.getElementById('stop').disabled && document.getElementById('server-fields').disabled;
+        const savedHistory = cards[0].dataset.state === 'confirmed' && cards[1].getAttribute('aria-current') === 'step';
+        render(base);
+        return {stageOrder:order==='returns,goldbox,specials,registered',missingHint,waitLocks,savedHistory};
+      })()`);
+      const stageLayout = {};
+      for (const width of [880, 1080]) {
+        window.setContentSize(width, 820);
+        stageLayout[width] = await window.webContents.executeJavaScript(`new Promise(resolve => {
+          let attempts=0; const check=()=>{ if (Math.abs(innerWidth-${width})<=2 || ++attempts>=40) resolve(Math.abs(innerWidth-${width})<=2 && document.documentElement.scrollWidth<=innerWidth && !document.getElementById('stage-flow').hidden); else setTimeout(check,50); }; check(); })`);
+      }
+      Object.assign(result, stageUi, { stageLayout });
+      if (![...Object.values(stageUi),...Object.values(stageLayout)].every(v=>v===true)) throw Error('단계 UI 확인 실패: '+JSON.stringify(result));
       // Hidden-window test runs may suspend animation frames; keep this wait bounded.
       await Promise.race([window.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))'), new Promise(resolve => setTimeout(resolve, 1500))]);
       let png;

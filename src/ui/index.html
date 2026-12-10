@@ -24,7 +24,7 @@
         <label class="repeat-option"><input id="all" type="checkbox"><span>3개 모두 순서대로</span></label>
         <label class="repeat-option"><input id="repeat" type="checkbox"><span>자동 반복 수집</span></label>
         <select id="interval" aria-label="반복 주기"><option value="30">30분마다</option><option value="60" selected>1시간마다</option><option value="120">2시간마다</option><option value="180">3시간마다</option></select>
-        <label class="repeat-option"><input id="check-registered-prices" type="checkbox"><span>수집 후 기존 링크 가격 확인 (4단계)</span></label>
+        <label class="repeat-option"><input id="check-registered-prices" type="checkbox"><span>수집 후 기존 등록 상품 가격 점검 (4단계)</span></label>
         <label class="speed">스크롤 간격 <select id="pause" aria-label="스크롤 간격"><option value="3000">3초</option><option value="5000">5초</option><option value="10000">10초</option></select></label>
       </div>
       <div class="options autorun-row">
@@ -40,7 +40,18 @@
         <div><span>다음 수집</span><strong id="next">예약 없음</strong></div>
       </div>
       <div class="progress-track"><div id="activity"></div></div>
+      <div id="stage-flow" class="stage-flow" hidden>
+        <ol aria-label="전체 순서">
+          <li data-stage="returns"><b>1 반품마켓</b><small>조회 → 서버 저장</small><em></em></li>
+          <li data-stage="goldbox"><b>2 골드박스</b><small>조회 → 서버 저장</small><em></em></li>
+          <li data-stage="specials"><b>3 판매자특가</b><small>조회 → 서버 저장</small><em></em></li>
+          <li data-stage="registered"><b>4 기존 등록 상품</b><small>가격 점검 → 전용 서버 저장</small><em></em></li>
+        </ol>
+        <p id="stage-caption" class="stage-caption" hidden></p>
+        <p id="stage-upload" class="stage-upload" hidden></p>
+      </div>
       <div class="run-actions"><button id="start" class="primary">수집 시작</button><button id="resume" class="secondary" disabled>이어서 수집</button><button id="check-registered" class="secondary" title="등록된 원본 링크의 최신 가격을 최대 8개씩 확인합니다. 서버 연결 없이도 점검·내 PC 저장이 가능하고, 가격 점검을 지원하는 서버에만 업로드합니다">등록 링크 가격 점검</button><button id="stop" class="stop" disabled>중지하고 저장</button><span id="saved">기록 없음</span></div>
+      <p id="server-required" class="error" hidden>서버 설정 필요: 업로드 토큰을 저장하거나, 내 PC에만 순회하려면 서버 자동 저장을 끄세요. 설정 전에는 3개 모두·4단계 회차가 시작되지 않습니다.</p>
       <p id="registered-summary" class="schedule-note" hidden></p>
       <p id="error" class="error" hidden></p>
     </section>
@@ -49,8 +60,10 @@
     </section>
     <section class="panel server-panel">
       <div class="section-title"><h2>서버 자동 저장</h2><span id="server-status">설정 전 · 내 PC에만 저장</span></div>
+      <label class="repeat-option server-toggle"><input id="server-enabled" type="checkbox"><span>서버 자동 저장 사용</span></label>
+      <p id="server-note" class="server-note" hidden></p>
       <p id="partner-status" hidden></p>
-      <form id="server-form" class="server-form" autocomplete="off">
+      <form id="server-form" class="server-form" autocomplete="off"><fieldset id="server-fields" class="server-fields">
         <label>서버 주소<input id="server-url" type="url" placeholder="https://todaykeywords.kr/project/returnpick/collector/" spellcheck="false"></label>
         <label>업로드 토큰<input id="server-token" type="password" placeholder="서버에서 발급한 업로드 토큰" spellcheck="false"></label>
         <label>PC 이름<input id="server-agent" type="text" maxlength="40" spellcheck="false"></label>
@@ -58,7 +71,7 @@
         <button type="button" id="server-test" class="secondary small">연결 확인</button>
         <button type="button" id="server-flush" class="secondary small">다시 보내기</button>
         <button type="button" id="server-latest" class="secondary small">기존 완료본 보내기</button>
-      </form>
+      </fieldset></form>
       <details><summary id="partner-setup">PC 딥링크 발급 설정</summary>
         <form id="partner-form" autocomplete="off">
           <label>Access Key <input id="partner-access" type="password" required autocomplete="off"></label>
@@ -68,7 +81,7 @@
       </details>
     </section>
     <section class="panel log-panel"><div class="section-title"><h2>수집 기록</h2><span>수집 중에도 결과를 차례로 보관합니다</span></div><div id="logs" role="log"><p class="empty">수집을 시작하면 진행 기록이 표시됩니다.</p></div></section>
-    <footer><span>천천히 스크롤 · 중복 제거 · 중간 결과 이어받기</span><span>ReturnPick Collector 1.4</span></footer>
+    <footer><span>천천히 스크롤 · 중복 제거 · 중간 결과 이어받기</span><span>ReturnPick Collector 1.4.3</span></footer>
   </main>
   <div id="toast" role="alert" hidden></div>
   <script src="app.js"></script>
