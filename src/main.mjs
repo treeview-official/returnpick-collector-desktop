@@ -70,6 +70,7 @@ else {
   handle('queueLatest', () => collector.queueLatest());
   handle('settings', value => collector.settings(value));
   handle('partnerKeys', keys => collector.setPartnerKeys(keys));
+  handle('dbLinks',(action,ids)=>collector.dbLinkAction(action,ids));
   handle('start', resume => collector.start(resume === true));
   handle('stop', () => collector.stop());
   // Manual only, fixed action: the renderer cannot pass URLs or any argument.
@@ -89,6 +90,10 @@ else {
   window.on('close', async event => {
     if (closing) return;
     event.preventDefault();
+    if (collector.dbLinks.busy) {
+      await dialog.showMessageBox(window,{type:'info',message:'DB 링크 작업이 진행 중입니다. 기존 DB 링크 탭에서 처리 중지를 누른 뒤 종료해주세요.'});
+      return;
+    }
     if (collector.running && !smoke && !probe && !collectTest && !collectAll) {
       const answer = await dialog.showMessageBox(window, { type: 'question', buttons: ['계속 수집', '저장 후 종료'], defaultId: 0, cancelId: 0, title: '수집 중입니다', message: '수집을 중지하고 현재 결과를 저장한 뒤 종료할까요?' });
       if (answer.response === 0) return;
@@ -146,6 +151,10 @@ else {
         await window.collector.settings({ sourceKey: 'specials' });
         const specials = (await window.collector.state()).config.sourceKey === 'specials' && document.querySelector('[data-source="specials"]');
         const registeredButton = document.getElementById('check-registered'), registeredToggle = document.getElementById('check-registered-prices');
+        document.getElementById('db-tab').click();
+        await window.collector.dbLinks('view');
+        if (document.getElementById('db-screen').hidden || !document.getElementById('collect-screen').hidden) throw Error('DB tab unavailable');
+        document.getElementById('collect-tab').click();
         return { bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
       })()`);
       if (!result.bridge || !result.registeredControls || !result.registeredDefaultOff || !result.specials || !result.nodeBlocked || result.overflow) throw new Error(JSON.stringify(result));

@@ -1,0 +1,14 @@
+.db-nav,.db-tools,.db-pager {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.db-nav {border-bottom:1px solid #dce3ee;margin-bottom:18px}
+.db-nav button {border:0;background:none;color:#626e83;padding:10px 16px;border-bottom:3px solid transparent}
+.db-nav button[aria-pressed="true"] {border-bottom-color:#2759ae;color:#203d72;font-weight:700}
+.db-tools {margin:16px 0}
+.db-tools input {padding:9px;border:1px solid #cfd7e5;border-radius:6px;min-width:220px}
+#db-screen p,.db-pager {font-size:13px;color:#566681}
+.db-table {width:100%;border-collapse:collapse;font-size:13px}
+.db-table th,.db-table td {text-align:left;padding:10px 8px;border-bottom:1px solid #e1e6ef}
+.db-table th {background:#f5f7fa;color:#536478}
+.db-table small {display:block;color:#62738b;overflow-wrap:anywhere;margin-top:4px}
+.db-table td:last-child {max-width:240px}
+.db-pager {justify-content:center;margin-top:16px}
+[hidden] {display:none!important}

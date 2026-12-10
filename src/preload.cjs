@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('collector', {
   queueLatest: () => ipcRenderer.invoke('collector:queueLatest'),
   settings: value => ipcRenderer.invoke('collector:settings', value),
   setPartnerKeys: keys => ipcRenderer.invoke('collector:partnerKeys', keys),
+  dbLinks: (action,ids) => ipcRenderer.invoke('collector:dbLinks',action,ids),
   start: resume => ipcRenderer.invoke('collector:start', resume === true),
   stop: () => ipcRenderer.invoke('collector:stop'),
   checkRegistered: () => ipcRenderer.invoke('collector:checkRegistered'),

@@ -63,7 +63,7 @@ function rp_partner_catalogue($file) {
             if (!is_array($row) || !rp_partner_id_valid($row['id'] ?? null)) throw new RuntimeException('invalid_catalogue_id');
             $url = rp_clean_coupang_url($row['originalUrl'] ?? null);
             if (isset($products[$row['id']]) && $products[$row['id']]['sourceUrl'] !== $url) throw new RuntimeException('duplicate_catalogue_id');
-            $products[$row['id']] = array('sourceUrl' => $url, 'source' => $source);
+            $products[$row['id']] = array('sourceUrl' => $url, 'source' => $source, 'title' => $row['title'] ?? '');
         }
     }
     return array('products' => $products, 'complete' => $complete);

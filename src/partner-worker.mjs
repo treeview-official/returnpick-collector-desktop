@@ -38,18 +38,28 @@ export async function issueOnPc(source, keys, fetcher = fetch, now = new Date())
   return {status:response.status, retryAfter, body};
 }
 
-export async function runPartnerWork({profile, server, keys, fetcher = fetch}) {
-  if (server.serverUrl !== PRODUCTION_UPLOAD || !server.token || !validKeys(keys)) return;
-  const relay = async (action, data) => {
+export function partnerRelay(server,keys,fetcher = fetch) {
+  if (server.serverUrl !== PRODUCTION_UPLOAD || !server.token) throw Error('운영 서버 연결을 설정해주세요.');
+  return async (action, data) => {
+    if (action !== 'download' && !validKeys(keys)) throw Error('수집 탭에서 PC 딥링크 발급 키를 먼저 등록해주세요.');
     const res = await fetcher(PRODUCTION_UPLOAD+'rp-partner.php?action='+action, {
       method:'POST', redirect:'error', signal:AbortSignal.timeout(15000),
-      headers:{'Content-Type':'application/json','X-RP-Token':server.token,'X-RP-Worker':workerProof(keys)},body:JSON.stringify(data)
+      headers:{'Content-Type':'application/json','X-RP-Token':server.token,...(action==='download'?{}:{'X-RP-Worker':workerProof(keys)})},body:JSON.stringify(data)
     });
-    if (!res.ok) throw Error('발급 서버 응답 '+res.status);
-    const reply = await res.json();
+    const reply = await res.json().catch(()=>null);
+    if (!res.ok || !reply) {
+      const error = Error('발급 서버 응답 '+res.status);
+      error.code = typeof reply?.error === 'string' ? reply.error : '';
+      throw error;
+    }
     if (reply.ok !== true) throw Error('발급 서버 응답을 확인해주세요.');
     return reply;
   };
+}
+
+export async function runPartnerWork({profile, server, keys, fetcher = fetch}) {
+  if (server.serverUrl !== PRODUCTION_UPLOAD || !server.token || !validKeys(keys)) return;
+  const relay = partnerRelay(server,keys,fetcher);
   const file = path.join(profile,'partner-receipt.json');
   let receipt;
   if (fs.existsSync(file)) receipt = JSON.parse(fs.readFileSync(file,'utf8'));

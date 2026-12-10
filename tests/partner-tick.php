@@ -1,5 +1,6 @@
 <?php
 require dirname(__DIR__) . '/server/collector/partner-tick.php';
+require_once dirname(__DIR__) . '/server/collector/db-links.php';
 function expect_value($wanted, $actual) {
     if ($wanted !== $actual) throw new RuntimeException('Unexpected result: ' . json_encode($actual));
 }
@@ -85,7 +86,20 @@ try {
     expect_value(2,$audit['review']);
     expect_value($job['source'],rp_partner_target('3:10:20',$config['catalogue_file'],$config['partner_links_file'])['url']);
     expect_value(0,rp_partner_sync($config,array('auditExisting'=>true))['audit']['quarantined']);
-    echo "Partner queue: passed\n";
+    $snapshot=rp_db_links($config,'download',array(),$later+2);
+    $option=$snapshot['rows'][2];
+    $oldRevision=array('id'=>$option['id'],'revision'=>$option['revision']);
+    $ticket=rp_db_links($config,'reserve',$oldRevision,$later+3)['ticket'];
+    $upload=$oldRevision+array('ticket'=>$ticket,'result'=>array('originalUrl'=>$option['source'],'landingUrl'=>$option['source'],'shortenUrl'=>'https://link.coupang.com/a/batch'));
+    $wrong=$upload; $wrong['result']['landingUrl'].='&itemId=12';
+    try { rp_db_links($config,'upload',$wrong,$later+4); throw new RuntimeException('wrong option accepted'); }
+    catch(RpPartnerFailure $e) {expect_value('option_unverified',$e->getMessage());}
+    expect_value('applied',rp_db_links($config,'upload',$upload,$later+4)['status']);
+    expect_value('applied',rp_db_links($config,'upload',$upload,$later+5)['status']);
+    expect_value($upload['result']['shortenUrl'],rp_partner_target($option['id'],$config['catalogue_file'],$config['partner_links_file'])['url']);
+    try {rp_db_links($config,'reserve',$oldRevision,$later+6);throw new RuntimeException('stale revision accepted');}
+    catch(RpPartnerFailure $e) {expect_value('changed',$e->getMessage());}
+    echo "Partner queue and DB link updates: passed\n";
 } finally {
     foreach (glob($dir . '/*') as $file) unlink($file);
     rmdir($dir);

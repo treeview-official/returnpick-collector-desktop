@@ -1,5 +1,5 @@
 <?php
-if (PHP_SAPI !== 'cli') { http_response_code(403); exit('CLI only'); }
+if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) { http_response_code(403); exit; }
 require_once __DIR__ . '/partner_links.php';
 
 class RpPartnerFailure extends RuntimeException {
@@ -130,7 +130,22 @@ function rp_partner_candidates($catalogue, $cache, $id, $retryReview = false) {
     return $result;
 }
 
+// Caller holds the existing partner cache lock for all rate-ledger updates.
+function rp_partner_rate($file, $now) {
+    $rate = rp_partner_json($file, true) ?? array('version'=>1,'calls'=>array(),'pausedUntil'=>0);
+    if (($rate['version'] ?? null) !== 1 || !is_array($rate['calls'] ?? null) || !is_int($rate['pausedUntil'] ?? null)) throw new RpPartnerFailure('invalid_rate_ledger');
+    foreach ($rate['calls'] as $stamp) if (!is_int($stamp) || $stamp < 0) throw new RpPartnerFailure('invalid_rate_ledger');
+    $rate['calls'] = array_values(array_filter($rate['calls'], function($stamp) use ($now) { return $stamp > $now-3600; }));
+    return $rate;
+}
+function rp_partner_reserve(&$rate, $now) {
+    if ($rate['pausedUntil'] > $now) throw new RpPartnerFailure('api_cooldown');
+    if (count($rate['calls']) >= 60) throw new RpPartnerFailure('hourly_budget_exhausted');
+    $rate['calls'][] = $now;
+}
+
 function rp_partner_sync($config, $options, $transport = null, $fixedNow = null) {
+    if (PHP_SAPI !== 'cli') throw new RuntimeException('CLI only');
     $report = array('status' => 'ok', 'mode' => !empty($options['dryRun']) ? 'dry_run' : 'sync',
         'products' => 0, 'pendingUrls' => 0, 'ready' => 0, 'needsReview' => 0, 'invalid' => 0,
         'converted' => 0, 'calls' => 0, 'httpStatus' => null, 'apiCode' => null);
@@ -265,21 +280,18 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
         $maxCalls = $options['maxCalls'] ?? 1;
         if ($batchSize < 1 || $batchSize > 10 || $maxCalls < 1 || $maxCalls > 60) throw new RpPartnerFailure('invalid_options');
         $rateFile = $file . '.rate.json';
+        if ($delivery === null && !empty($options['automatic'])) {
+            $manual = rp_partner_rate($rateFile, $clock())['manual'] ?? array();
+            foreach (array_keys($pending['urls']) as $source) {
+                if (($manual[hash('sha256',$source)]['at'] ?? 0) > $clock()-900) unset($pending['urls'][$source]);
+            }
+        }
         foreach (array_chunk(array_keys($pending['urls']), $batchSize) as $urls) {
             if ($report['calls'] >= $maxCalls) { $report['status'] = 'max_calls_reached'; break; }
-            $rate = rp_partner_json($rateFile, true) ?? array('version' => 1, 'calls' => array(), 'pausedUntil' => 0);
-            if (($rate['version'] ?? null) !== 1 || !is_array($rate['calls'] ?? null) || !is_int($rate['pausedUntil'] ?? null)) throw new RpPartnerFailure('invalid_rate_ledger');
-            foreach ($rate['calls'] as $stamp) {
-                if (!is_int($stamp) || $stamp < 0) throw new RpPartnerFailure('invalid_rate_ledger');
-            }
             $now = $clock();
-            $rate['calls'] = array_values(array_filter($rate['calls'], function ($stamp) use ($now) {
-                return is_int($stamp) && $stamp > $now - 3600;
-            }));
+            $rate = rp_partner_rate($rateFile,$now);
             if ($delivery === null) {
-                if ($rate['pausedUntil'] > $now) throw new RpPartnerFailure('api_cooldown');
-                if (count($rate['calls']) >= 60) throw new RpPartnerFailure('hourly_budget_exhausted');
-                $rate['calls'][] = $now;
+                rp_partner_reserve($rate,$now);
                 rp_partner_atomic_json($rateFile, $rate);
             }
             $report['calls']++;

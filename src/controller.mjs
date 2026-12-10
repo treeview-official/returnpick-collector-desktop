@@ -8,7 +8,8 @@ import * as goldbox from './engine/goldbox.mjs';
 import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
 import { ServerSync } from './sync.mjs';
-import { runPartnerWork, validKeys } from './partner-worker.mjs';
+import { runPartnerWork, validKeys,partnerRelay } from './partner-worker.mjs';
+import { DbLinkBatch } from './db-link-batch.mjs';
 import { SOURCES, LABELS, defaults, validateSettings, SERVER_KEYS } from './settings.mjs';
 import { runRegisteredCheck, registeredStatus, uploadGate } from './registered-stage.mjs';
 
@@ -24,6 +25,7 @@ export class Collector extends EventEmitter {
     try { this.config = validateSettings(stored); } catch { this.config = { ...defaults }; }
     this.outputDir = typeof stored.outputDir === 'string' && path.isAbsolute(stored.outputDir) ? stored.outputDir : outputDir;
     this.token = this.readToken(stored);
+    this.dbLinks = new DbLinkBatch(profile);
     this.partnerKeyFile = path.join(profile,'partner-credentials.dat');
     try {
       this.partnerKeys = JSON.parse(safeStorage.decryptString(fs.readFileSync(this.partnerKeyFile)));
@@ -66,6 +68,11 @@ export class Collector extends EventEmitter {
     this.partnerKeys = credentials;
     this.pollServer();
     return this.snapshot();
+  }
+  dbLinkAction(action,ids) {
+    if (action==='view'||action==='stop') return this.dbLinks.run(action);
+    if (!this.sync.configured()) throw Error('서버 자동 저장 연결을 먼저 설정해주세요.');
+    return this.dbLinks.run(action,ids,partnerRelay({serverUrl:this.config.serverUrl,token:this.token},this.partnerKeys),this.partnerKeys);
   }
   snapshot() { return { ...this.state, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys) } }; }
   publish() { this.emit('change', this.snapshot()); }
