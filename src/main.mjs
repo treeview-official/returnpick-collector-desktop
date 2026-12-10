@@ -69,6 +69,7 @@ else {
   handle('state', () => collector.snapshot());
   handle('queueLatest', () => collector.queueLatest());
   handle('settings', value => collector.settings(value));
+  handle('partnerKeys', keys => collector.setPartnerKeys(keys));
   handle('start', resume => collector.start(resume === true));
   handle('stop', () => collector.stop());
   // Manual only, fixed action: the renderer cannot pass URLs or any argument.

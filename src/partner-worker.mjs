@@ -1,0 +1,72 @@
+import { createHmac } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { PRODUCTION_UPLOAD } from './settings.mjs';
+import { writeJson } from './storage.mjs';
+
+const apiPath = '/v2/providers/affiliate_open_api/apis/openapi/v1/deeplink';
+const mac = (value, secret) => createHmac('sha256', secret).update(value).digest('hex');
+export const workerProof = (keys) => mac('returnpick:pc-worker:v1:' + keys.access, keys.secret);
+export function validKeys(keys) {
+  return [keys?.access,keys?.secret].every(value => typeof value === 'string' && /^[A-Za-z0-9_-]{4,256}$/.test(value));
+}
+
+export async function issueOnPc(source, keys, fetcher = fetch, now = new Date()) {
+  const url = new URL(source);
+  if (!validKeys(keys) || url.protocol !== 'https:' || url.username || url.password || url.port ||
+      !['www.coupang.com','coupang.com','trip.coupang.com'].includes(url.hostname)) throw Error('발급할 쿠팡 주소를 확인해주세요.');
+  const date = now.toISOString().slice(2,19).replace(/[-:]/g,'') + 'Z';
+  const signature = mac(date+'POST'+apiPath, keys.secret);
+  const response = await fetcher('https://api-gateway.coupang.com'+apiPath, {
+    method:'POST', redirect:'error', signal:AbortSignal.timeout(20000),
+    headers:{'Content-Type':'application/json',Authorization:`CEA algorithm=HmacSHA256, access-key=${keys.access}, signed-date=${date}, signature=${signature}`},
+    body:JSON.stringify({coupangUrls:[source]})
+  });
+  const retryAfter = Math.min(86400, Math.max(0, Number(response.headers.get('retry-after')) || 0));
+  const data = response.ok ? await response.json().catch(()=>null) : null;
+  const body = {};
+  if (data && (typeof data.rCode === 'string' || Number.isInteger(data.rCode))) {
+    body.rCode = String(data.rCode).slice(0,12);
+    if (String(data.rMessage).trim().toLowerCase() === 'url convert failed') body.rMessage = 'url convert failed';
+    if (Array.isArray(data.data) && data.data.length === 1) {
+      const row = data.data[0];
+      body.data = [Object.fromEntries(['originalUrl','shortenUrl','landingUrl'].filter(key =>
+        typeof row?.[key] === 'string' && row[key].length <= 8192 && ![keys.access,keys.secret].some(k => row[key].includes(k))
+      ).map(key => [key,row[key]]))];
+    }
+  }
+  return {status:response.status, retryAfter, body};
+}
+
+export async function runPartnerWork({profile, server, keys, fetcher = fetch}) {
+  if (server.serverUrl !== PRODUCTION_UPLOAD || !server.token || !validKeys(keys)) return;
+  const relay = async (action, data) => {
+    const res = await fetcher(PRODUCTION_UPLOAD+'rp-partner.php?action='+action, {
+      method:'POST', redirect:'error', signal:AbortSignal.timeout(15000),
+      headers:{'Content-Type':'application/json','X-RP-Token':server.token,'X-RP-Worker':workerProof(keys)},body:JSON.stringify(data)
+    });
+    if (!res.ok) throw Error('발급 서버 응답 '+res.status);
+    const reply = await res.json();
+    if (reply.ok !== true) throw Error('발급 서버 응답을 확인해주세요.');
+    return reply;
+  };
+  const file = path.join(profile,'partner-receipt.json');
+  let receipt;
+  if (fs.existsSync(file)) receipt = JSON.parse(fs.readFileSync(file,'utf8'));
+  else {
+    const {job} = await relay('claim',{});
+    if (!job) return;
+    if (![job.id,job.nonce].every(x=>typeof x === 'string' && /^[0-9a-f]{48}$/.test(x))) throw Error('발급 작업 형식 오류');
+    let response;
+    try { response = await issueOnPc(job.source, keys, fetcher); }
+    catch { response = {status:0, body:{}}; }
+    receipt = {id:job.id,nonce:job.nonce,response};
+    writeJson(file,receipt);
+  }
+  const ack = await relay('finish', receipt);
+  fs.unlinkSync(file);
+  if (ack.expired) return 'PC 발급 요청이 만료되어 서버가 다시 확인합니다.';
+  return receipt.response.status === 200 && receipt.response.body.rCode === '0'
+    ? '이 PC에서 딥링크를 발급했습니다. 서버에서 상품과 옵션을 검증합니다.'
+    : '이 PC에서 받은 쿠팡 응답을 서버에 전달했습니다. 발급 상태를 확인해주세요.';
+}

@@ -17,6 +17,17 @@ function renderServer(server, config) {
     }
   } else if (config.serverUrl && !server.tokenSet) text = '업로드 토큰을 입력해주세요';
   status.textContent = text; status.className = tone; status.title = text;
+  const links = server.partnerLinks;
+  const states = {idle:'대기 항목 없음',pending:'발급 대기',awaiting_pc:'PC 발급·결과 반영 대기',pc_offline:'발급 PC 연결 대기',cooldown:'호출 제한 대기',blocked:'API 응답 확인 필요',unavailable:'작업 확인 필요',offline:'작업 응답 없음'};
+  $('partner-setup').textContent = server.partnerKeysSet ? 'PC 딥링크 발급 설정 · 키 등록됨' : 'PC 딥링크 발급 설정 · 키 등록 필요';
+  const partner = $('partner-status');
+  partner.hidden = !links || !Object.hasOwn(states, links.state);
+  if (!partner.hidden) {
+    const counts = [ ['ready','사용 중'], ['pending','대기'], ['review','검증 보류'] ]
+      .filter(([key]) => Number.isSafeInteger(links[key]))
+      .map(([key,label]) => `${label} ${links[key].toLocaleString()}개`);
+    partner.textContent = ['PC 딥링크 · '+states[links.state], ...counts].join(' · ');
+  }
   $('save-target').textContent = server.configured ? '내 PC + 서버 DB에 저장' : '내 PC에 저장';
   if (!serverFormDirty) {
     $('server-url').value = config.serverUrl || '';
@@ -97,6 +108,13 @@ $('choose').addEventListener('click', () => action(() => window.collector.select
 $('open').addEventListener('click', () => action(() => window.collector.openFolder()));
 $('browser').addEventListener('click', () => action(() => window.collector.showBrowser()));
 window.collector.onChange(render);
+$('partner-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    const next = await window.collector.setPartnerKeys({access:$('partner-access').value.trim(),secret:$('partner-secret').value.trim()});
+    $('partner-form').reset(); render(next); toast('이 PC에 파트너스 키를 저장했습니다.');
+  });
+});
 $('server-latest').addEventListener('click', () => action(async () => {
   const count = await window.collector.queueLatest();
   toast(count ? `상품군별 최근 완료본 ${count}건을 전송 대기열에 추가했습니다.` : '저장 폴더에 이전 완료본이 없습니다.');

@@ -8,6 +8,7 @@ import * as goldbox from './engine/goldbox.mjs';
 import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
 import { ServerSync } from './sync.mjs';
+import { runPartnerWork, validKeys } from './partner-worker.mjs';
 import { SOURCES, LABELS, defaults, validateSettings, SERVER_KEYS } from './settings.mjs';
 import { runRegisteredCheck, registeredStatus, uploadGate } from './registered-stage.mjs';
 
@@ -23,6 +24,10 @@ export class Collector extends EventEmitter {
     try { this.config = validateSettings(stored); } catch { this.config = { ...defaults }; }
     this.outputDir = typeof stored.outputDir === 'string' && path.isAbsolute(stored.outputDir) ? stored.outputDir : outputDir;
     this.token = this.readToken(stored);
+    this.partnerKeyFile = path.join(profile,'partner-credentials.dat');
+    try {
+      this.partnerKeys = JSON.parse(safeStorage.decryptString(fs.readFileSync(this.partnerKeyFile)));
+    } catch { this.partnerKeys = null; }
     this.state = { phase: 'idle', count: 0, actions: 0, lastAction: '수집할 목록을 선택하고 시작해주세요.', logs: [], nextRunAt: null, lastResults: {}, currentSource: null };
     for (const source of SOURCES) {
       const saved = readJson(this.checkpoint(source));
@@ -53,7 +58,16 @@ export class Collector extends EventEmitter {
   }
   checkpoint(source = this.config.sourceKey) { return path.join(this.profile, 'checkpoints', `${source}.json`); }
   summary(data) { return { count: data.productCount || 0, updatedAt: data.updatedAt, complete: !!data.collectionComplete, resumable: !data.collectionComplete && !!data.products?.length, status: data.status }; }
-  snapshot() { return { ...this.state, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), tokenSet: !!this.token } }; }
+  setPartnerKeys(keys) {
+    if (!validKeys(keys) || !safeStorage.isEncryptionAvailable()) throw Error('파트너스 키와 Windows 암호화 설정을 확인해주세요.');
+    const credentials = {access:keys.access,secret:keys.secret};
+    fs.writeFileSync(this.partnerKeyFile+'.tmp',safeStorage.encryptString(JSON.stringify(credentials)));
+    fs.renameSync(this.partnerKeyFile+'.tmp',this.partnerKeyFile);
+    this.partnerKeys = credentials;
+    this.pollServer();
+    return this.snapshot();
+  }
+  snapshot() { return { ...this.state, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys) } }; }
   publish() { this.emit('change', this.snapshot()); }
   log(message) {
     this.state.logs.push({ at: new Date().toISOString(), message });
@@ -292,6 +306,16 @@ export class Collector extends EventEmitter {
       const commands = await this.sync.poll({ phase: this.state.phase, source: this.state.currentSource || this.config.sourceKey, count: this.state.count,
         lastAction: this.state.lastAction, nextRunAt: this.state.nextRunAt ? new Date(this.state.nextRunAt).toISOString() : null,
         repeat: this.config.repeat, version: this.version });
+      if (!this.sync.lastPollError && validKeys(this.partnerKeys)) {
+        try {
+          const note = await runPartnerWork({profile:this.profile,server:{serverUrl:this.config.serverUrl,token:this.token},keys:this.partnerKeys});
+          if (note) this.log(note);
+          this.lastPartnerError = null;
+        } catch (error) {
+          if (this.lastPartnerError !== error.message) this.log('PC 딥링크 · '+error.message);
+          this.lastPartnerError = error.message;
+        }
+      }
       for (const command of commands) {
         let result;
         try {

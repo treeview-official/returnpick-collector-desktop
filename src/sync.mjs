@@ -46,7 +46,8 @@ export class ServerSync extends EventEmitter {
   status() {
     return { configured: this.configured(), outbox: this.pending().length, awaitingDb: !!this.pendingReceipt, failures: this.failures,
       nextAttemptAt: this.nextAttemptAt || null, lastUploadAt: this.lastUploadAt, lastUploadError: this.lastUploadError,
-      lastPollAt: this.lastPollAt, lastPollError: this.lastPollError };
+      lastPollAt: this.lastPollAt, lastPollError: this.lastPollError,
+      partnerLinks: this.configured() && this.partnerPeer === targetId(this.getServer()) && this.peerUntil > this.now() ? this.partnerLinks : null };
   }
   changed() { this.emit('change', this.status()); }
 
@@ -123,6 +124,7 @@ export class ServerSync extends EventEmitter {
           this.failures = 0; this.nextAttemptAt = 0;
           this.lastUploadAt = new Date(this.now()).toISOString(); this.lastUploadError = null;
           this.log(`서버 DB 저장 확인 · ${result.source} ${Number(result.saved).toLocaleString()}개`);
+          if (!verified && this.status().partnerLinks) this.log('공개 목록에 반영된 새 옵션은 PC 딥링크 발급 대상입니다.');
         } catch (error) {
           if ([400,413,422].includes(error.status)) {
             this.pendingReceipt = null;
@@ -153,10 +155,12 @@ export class ServerSync extends EventEmitter {
       const result = await this.request('rp-agent.php', 'action=poll', JSON.stringify({ agent: this.getServer().agent, state: { ...state, outbox: this.pending().length } }));
       this.peer = result.capabilities?.includes?.(PRICE_CHECK) && Array.isArray(result.capabilities) ? peer : null;
       this.peerUntil = this.now() + 120000;
+      this.partnerPeer = peer;
+      this.partnerLinks = result.partnerLinks ?? null;
       this.lastPollAt = new Date(this.now()).toISOString(); this.lastPollError = null;
       return Array.isArray(result.commands) ? result.commands : [];
     } catch (error) {
-      this.peer = null; this.lastPollError = error.message;
+      this.peer = null; this.partnerPeer = null; this.lastPollError = error.message;
       return [];
     } finally { this.changed(); }
   }

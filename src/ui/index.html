@@ -49,6 +49,7 @@
     </section>
     <section class="panel server-panel">
       <div class="section-title"><h2>서버 자동 저장</h2><span id="server-status">설정 전 · 내 PC에만 저장</span></div>
+      <p id="partner-status" hidden></p>
       <form id="server-form" class="server-form" autocomplete="off">
         <label>서버 주소<input id="server-url" type="url" placeholder="https://todaykeywords.kr/project/returnpick/collector/" spellcheck="false"></label>
         <label>업로드 토큰<input id="server-token" type="password" placeholder="서버에서 발급한 업로드 토큰" spellcheck="false"></label>
@@ -58,6 +59,13 @@
         <button type="button" id="server-flush" class="secondary small">다시 보내기</button>
         <button type="button" id="server-latest" class="secondary small">기존 완료본 보내기</button>
       </form>
+      <details><summary id="partner-setup">PC 딥링크 발급 설정</summary>
+        <form id="partner-form" autocomplete="off">
+          <label>Access Key <input id="partner-access" type="password" required autocomplete="off"></label>
+          <label>Secret Key <input id="partner-secret" type="password" required autocomplete="off"></label>
+          <button class="secondary small" type="submit">이 PC에 암호화 저장</button>
+        </form>
+      </details>
     </section>
     <section class="panel log-panel"><div class="section-title"><h2>수집 기록</h2><span>수집 중에도 결과를 차례로 보관합니다</span></div><div id="logs" role="log"><p class="empty">수집을 시작하면 진행 기록이 표시됩니다.</p></div></section>
     <footer><span>천천히 스크롤 · 중복 제거 · 중간 결과 이어받기</span><span>ReturnPick Collector 1.4</span></footer>
