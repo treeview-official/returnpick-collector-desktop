@@ -9,6 +9,8 @@ class El {
     this.children = nodes.filter(n => n instanceof El);
     for (const child of this.children) child.parentElement = this;
   }
+  get nodeType() { return 1; }
+  get childNodes() { return this.nodes.map(n => typeof n === 'string' ? { nodeType: 3, textContent: n } : n); }
   get tagName() { return this.tag.toUpperCase(); }
   get className() { return this.attrs.class || ''; }
   get textContent() { return this.nodes.map(n => typeof n === 'string' ? n : n.textContent).join(''); }
@@ -291,4 +293,11 @@ test('offer evidence rides beside confirmed rows and never enters the row; v2 un
   // USED_DETAIL link on the old screen: offer evidence is still allowed, prices are not.
   const legacy = evaluateObservation(graded({ originalUrl: USED_URL, affiliateUrl: USED_URL }), inspect(USED_URL, oldBody(standardRows())), NOW);
   assert.deepEqual([legacy.status, legacy.reason, legacy.displayOffer.amount], ['offer_verified', 'price:return_offer_not_shown', 50320]);
+});
+
+test('hidden prices and hidden parts of a visible price are not evidence', () => {
+  const obs = inspect(URL1, [h('div.prod-atf', {}, h('div.prod-price-container', {},
+    h('div.prod-sale-price', {hidden: ''}, h('span.total-price', {}, h('strong', {}, '19,000원'))),
+    h('div.prod-sale-price', {}, h('span.total-price', {}, h('strong', {}, h('span', {'aria-hidden':'true'}, '19,000원'), '32,000원')))))]);
+  assert.equal(obs.listedPrice, 32000);
 });

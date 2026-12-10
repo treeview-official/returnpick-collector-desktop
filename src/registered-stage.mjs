@@ -94,7 +94,7 @@ export function optionKey(product, market) {
   const ids = [product.productId, product.itemId, product.vendorItemId].map(value => typeof value === 'number' ? String(value) : value);
   if (!ids.every(value => typeof value === 'string' && ID.test(value))) return null;
   const expected = market === 'returns' ? ids.join(':') : [market, ...ids].join(':');
-  if (product.id !== undefined && product.id !== expected) return null;
+  if (product.id !== undefined && product.id !== expected && product.id !== ids.join(':')) return null;
   return [market, ...ids].join(':');
 }
 
@@ -109,7 +109,7 @@ export function catalogueOptions(catalogue) {
       const key = optionKey(product, market);
       if (!key || seen.has(key)) { rejected++; return; }
       seen.add(key);
-      options.push({ key, market, index, product: market === 'returns' ? product : { ...product, sourceKey: market } });
+      options.push({ key, market, index, product: market === 'returns' ? product : { ...product, sourceKey: market, id: key } });
     });
   }
   return { options, blocks, rejected, revision: typeof catalogue?.catalogueRevision === 'string' ? catalogue.catalogueRevision.slice(0, 200) : null };
@@ -251,7 +251,7 @@ export function buildRow(product, evaluation, market, when) {
   const evidence = row.verification?.fields && typeof row.verification.fields === 'object' ? row.verification.fields : null;
   for (const key of ['productId', 'itemId', 'vendorItemId'])
     if (row[key] !== undefined && row[key] !== null && String(row[key]) !== String(product[key])) return { reason: 'id_mismatch' };
-  if (!evidence || !Object.hasOwn(evidence, 'listedPrice')) return { reason: 'unverified_price' };
+  if (!evidence || (!Object.hasOwn(evidence, 'listedPrice') && !(market === 'returns' && Object.hasOwn(evidence, 'usedLowestPrice')))) return { reason: 'unverified_price' };
   const { id, affiliateUrl, categories, ...prior } = product;
   const result = { ...prior };
   let changed = false;
@@ -266,7 +266,7 @@ export function buildRow(product, evaluation, market, when) {
     if (next !== prior[field]) changed = true;
     result[field] = next;
   }
-  if (!positive(result.listedPrice)) return { reason: 'unverified_price' };
+  if (!positive(result.listedPrice) && !(market === 'returns' && positive(result.usedLowestPrice))) return { reason: 'unverified_price' };
   if (!Number.isFinite(Date.parse(observedAt)) || (product.observedAt && !(Date.parse(observedAt) > Date.parse(product.observedAt)))) return { reason: 'unverified_time' };
   const pricesSame = result.listedPrice === prior.listedPrice && result.listedOriginalPrice === prior.listedOriginalPrice;
   const bothProven = !evidence || (Object.hasOwn(evidence, 'listedPrice') && Object.hasOwn(evidence, 'listedOriginalPrice'));

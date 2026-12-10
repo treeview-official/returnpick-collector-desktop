@@ -104,8 +104,8 @@ export class ServerSync extends EventEmitter {
             // Never send a price-only check to an old full-row ingest endpoint, including after restart.
             if (verified[1] !== targetId(this.getServer()) || !this.capabilities.includes(PRICE_CHECK)) continue;
             result = await this.request('rp-registered-prices.php','',payload,true);
-            if (result.kind !== PRICE_CHECK || !Number.isSafeInteger(result.reviewed) || result.reviewed < 1 || result.reviewed > 8 ||
-                !Number.isSafeInteger(result.saved) || result.saved < 0 || result.saved > result.reviewed) throw Error('가격 점검 저장 확인을 기다리는 중입니다.');
+            if (!result.pending && (result.kind !== PRICE_CHECK || !Number.isSafeInteger(result.reviewed) || result.reviewed < 1 || result.reviewed > 8 ||
+                !Number.isSafeInteger(result.saved) || result.saved < 0 || result.saved > result.reviewed)) throw Error('가격 점검 저장 확인을 기다리는 중입니다.');
           } else {
             if (this.pendingReceipt === id) result=await this.request('rp-ingest.php','receipt='+id,'{}');
             if (!result || result.missing) result=await this.request('rp-ingest.php','',payload,true);

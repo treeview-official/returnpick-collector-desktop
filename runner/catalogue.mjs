@@ -72,7 +72,15 @@ export async function publishCatalogue(pool, output, lastRevision) {
         let item;
         try { item = marketBlock(source,{metadata:run.metadata,product_count:1},[raw]).products[0]; }
         catch { continue; } // Partial rows with missing option IDs or invalid links cannot be published.
-        const old = previous.get(item.id);
+        const old = refreshed.get(item.id) || previous.get(item.id);
+        if (meta.origin === 'registered_price_check_v1') {
+          if (!old || Date.parse(old.observedAt) !== Date.parse(raw.priceCheckPriorAt)) continue;
+          const prices = {};
+          for (const key of ['listedPrice','listedOriginalPrice','usedLowestPrice','listedDiscountPercent'])
+            if (Object.hasOwn(raw,key)) prices[key]=raw[key];
+          refreshed.set(item.id,{...old,...prices,observedAt});
+          continue;
+        }
         if (Date.parse(refreshed.get(item.id)?.observedAt || old?.observedAt) >= Date.parse(observedAt)) continue;
         refreshed.set(item.id,{...item,observedAt,order:raw.order ?? 0,
           categories:item.categories.length ? item.categories : old?.categories || [],

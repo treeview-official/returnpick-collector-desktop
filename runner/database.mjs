@@ -4,6 +4,8 @@ import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { productKey } from '../src/engine/browser.mjs';
 
+import { checkKind, mergeChecked, validateChecks } from './registered-checks.mjs';
+
 const require = createRequire(import.meta.url);
 const markets = new Set(['returns','goldbox','specials','partners_goldbox']);
 const schema = [
@@ -113,6 +115,47 @@ export function database(root) {
     } catch(e) { await c.rollback(); throw e; }
     finally { c.release(); }
   }
+  async function putChecked(source, data, receipt) {
+    validateChecks(source, data);
+    await ready();
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      // Serialize against other price checks and the complete snapshot defining membership.
+      const [[base]] = await conn.execute(
+        'SELECT id,finished_at FROM collection_runs WHERE source=? AND complete=1 ORDER BY finished_at DESC LIMIT 1 FOR UPDATE', [source]);
+      if (!base) throw Error('Missing catalogue snapshot');
+      const info = batchInfo(source,data);
+      const [[existing]] = await conn.execute(
+        'SELECT product_count,metadata FROM collection_runs WHERE source=? AND complete=0 AND finished_at=? FOR UPDATE', [source,info.finished]);
+      if (existing) {
+        await conn.commit();
+        return JSON.parse(existing.metadata).receipt === receipt ? Number(existing.product_count) : 0;
+      }
+      const rows = [];
+      for (const input of data.products) {
+        const [[prior]] = await conn.execute(
+          `SELECT o.product_json FROM price_observations o JOIN collection_runs r ON r.id=o.run_id
+           WHERE r.source=? AND o.product_key=? AND (r.id=? OR (r.complete=0 AND r.finished_at>? AND o.observed_at>?))
+           ORDER BY o.observed_at DESC,r.finished_at DESC,r.id DESC LIMIT 1 FOR UPDATE`,
+          [source,productKey(input),base.id,base.finished_at,base.finished_at]);
+        if (!prior) continue;
+        const row = mergeChecked(source,JSON.parse(prior.product_json),input);
+        if (row && Date.parse(row.observedAt) > Number(base.finished_at)) rows.push({...row,priceCheckPriorAt:input.priceCheck.previousObservedAt});
+      }
+      if (rows.length) {
+        const meta={sourceKey:source,sourceUrl:data.sourceUrl,origin:checkKind,receipt,
+          collectionComplete:false,productCount:rows.length,status:'partial',finishedAt:data.finishedAt};
+        const [run]=await conn.execute('INSERT INTO collection_runs(source,finished_at,complete,product_count,metadata) VALUES (?,?,0,?,?)',
+          [source,info.finished,rows.length,JSON.stringify(meta)]);
+        for (const row of rows) await conn.execute('INSERT INTO price_observations(run_id,product_key,observed_at,listed_price,used_lowest_price,original_price,product_json) VALUES (?,?,?,?,?,?,?)',
+          [run.insertId,...observation(row,info,row.order ?? 0)]);
+      }
+      await conn.commit();
+      return rows.length;
+    } catch (error) { await conn.rollback(); throw error; }
+    finally { conn.release(); }
+  }
   const spool=path.join(root,'pending-db');
   fs.mkdirSync(spool,{recursive:true});
   async function save(source,data) {
@@ -143,5 +186,5 @@ export function database(root) {
       FROM collection_runs r GROUP BY source, complete ORDER BY source,complete`);
     return rows;
   }
-  return {save, put, drain, counts, ready, close:()=>pool.end()};
+  return {save, put, putChecked, drain, counts, ready, close:()=>pool.end()};
 }

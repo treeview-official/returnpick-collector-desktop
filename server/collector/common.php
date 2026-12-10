@@ -42,3 +42,9 @@ function receipt($id) {
     }
     if (is_file("$queue/$id.gz")) reply(202,array('ok'=>false,'pending'=>true,'receipt'=>$id));
 }
+
+function price_worker_ready() {
+    global $queue;
+    $last=@filemtime("$queue/price-worker.ready");
+    return $last && time()-$last < 300;
+}

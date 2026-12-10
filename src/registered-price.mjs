@@ -85,7 +85,28 @@ export function inspectDocument(arg) {
   const percent = s => { const m = /^(\d{1,2})\s*%$/.exec(clean(s)); return m ? Number(m[1]) : null; };
   const all = (root, sel) => root ? Array.from(root.querySelectorAll(sel)) : [];
   const first = (root, list) => { for (const s of list) { const n = root && root.querySelector(s); if (n) return n; } return null; };
-  const leaves = root => all(root, '*').filter(n => !n.children || n.children.length === 0);
+  const visible = node => {
+    if (node.checkVisibility && !node.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+    for (let p = node; p; p = p.parentElement) {
+      if (p.hasAttribute('hidden') || p.getAttribute('aria-hidden') === 'true' ||
+          /(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(p.getAttribute('style') || '')) return false;
+    }
+    return true;
+  };
+  const visibleText = node => {
+    if (!visible(node)) return '';
+    if (!node.children?.length) return node.textContent;
+    return Array.from(node.childNodes).map(child => child.nodeType === 3 ? child.textContent :
+      child.nodeType === 1 ? visibleText(child) : '').join('');
+  };
+  const firstVisible = (root, selectors) => {
+    for (const selector of selectors) {
+      const match = all(root, selector).find(visible);
+      if (match) return match;
+    }
+    return null;
+  };
+  const leaves = root => all(root, '*').filter(n => (!n.children || n.children.length === 0) && visible(n));
   const cls = n => typeof n.className === 'string' ? n.className : (n.getAttribute && n.getAttribute('class')) || '';
   const within = (n, root, test) => { for (let x = n; x && x !== root; x = x.parentElement) if (test(x)) return true; return false; };
   const EXCLUDED_CLASS = /coupon|wow|ccid|installment|reward|cashback|benefit|card-?discount|membership/i;
@@ -118,7 +139,7 @@ export function inspectDocument(arg) {
   out.landingType = single('landingType');
   if (/찾을 수 없|존재하지 않|판매\s*(중지|종료)된/.test(docTitle) || first(doc, P.notFound)) { out.notFound = true; return out; }
 
-  const root = first(doc, P.selectedRoots);
+  const root = firstVisible(doc, P.selectedRoots);
   out.mode = root ? (root.matches ? root.matches(P.usedRoot) : cls(root).split(/\s+/).includes(P.usedRoot.slice(1))) ? 'used_detail' : 'normal' : null;
   if (root) {
     const ids = { productId: 'data-product-id', itemId: 'data-item-id', vendorItemId: 'data-vendor-item-id' };
@@ -130,8 +151,8 @@ export function inspectDocument(arg) {
       if (values.size === 1) found[key] = [...values][0];
     }
     if (conflict || Object.keys(found).length) out.pageIds = { ...found, ...(conflict ? { conflict: true } : {}) };
-    const heading = first(root, P.title);
-    out.title = heading ? clean(heading.textContent) || null : null;
+    const heading = firstVisible(root, P.title);
+    out.title = heading ? clean(visibleText(heading)) || null : null;
     const grades = new Set();
     for (const leaf of leaves(root)) {
       if (inOfferRow(leaf, root)) continue;
@@ -141,10 +162,10 @@ export function inspectDocument(arg) {
     out.conditionLabels = [...grades];
     if (grades.size === 1) { out.usedGrade = [...grades][0]; out.evidence.usedGrade = 'selected_area_badge'; }
   }
-  if (!out.title) { const t = first(doc, P.documentTitle); out.title = t ? clean(t.textContent) || null : null; }
+  if (!out.title) { const t = firstVisible(doc, P.documentTitle); out.title = t ? clean(visibleText(t)) || null : null; }
 
   const scopeRoot = root || doc;
-  const scope = first(scopeRoot, P.priceScopes);
+  const scope = firstVisible(scopeRoot, P.priceScopes);
   const bound = new Set();
   const take = (field, value, source, node) => {
     if (value == null) return;
@@ -158,8 +179,8 @@ export function inspectDocument(arg) {
     if (out.mode === 'normal') {
       for (const [list, field, parse] of [[P.semanticSale, 'listedPrice', amount], [P.semanticOriginal, 'listedOriginalPrice', amount], [P.semanticDiscount, 'listedDiscountPercent', percent]]) {
         for (const sel of list) {
-          const nodes = all(scope, sel).filter(n => !excluded(n));
-          const values = new Set(nodes.map(n => parse(n.textContent)).filter(v => v != null));
+          const nodes = all(scope, sel).filter(n => visible(n) && !excluded(n));
+          const values = new Set(nodes.map(n => parse(visibleText(n))).filter(v => v != null));
           if (values.size === 1) { take(field, [...values][0], 'semantic_class:' + sel); nodes.forEach(n => leaves(n).concat([n]).forEach(x => bound.add(x))); break; }
           if (values.size > 1) { out.evidence[field] = 'ambiguous'; break; }
         }
@@ -175,7 +196,7 @@ export function inspectDocument(arg) {
       let target = null, value = inline ? amount(inline[2]) : null;
       if (inline) target = leaf;
       for (let box = leaf.parentElement, depth = 0; value == null && box && depth < 2 && box !== scope.parentElement; box = box.parentElement, depth++) {
-        const amounts = leaves(box).filter(n => n !== leaf && amount(n.textContent) != null);
+        const amounts = leaves(box).filter(n => n !== leaf && amount(visibleText(n)) != null);
         if (amounts.length === 1) { target = amounts[0]; value = amount(target.textContent); }
         if (amounts.length) break;
       }
@@ -200,10 +221,10 @@ export function inspectDocument(arg) {
   if (out.mode === 'used_detail') { out.listedPrice = null; out.listedOriginalPrice = null; out.listedDiscountPercent = null; }
 
   // Return-market summary: only an explicit "최저 N원" inside a return summary block.
-  const summaries = P.usedSummaries.flatMap(sel => all(doc, sel)).filter(n => /반품/.test(clean(n.textContent)));
+  const summaries = P.usedSummaries.flatMap(sel => all(doc, sel)).filter(n => /반품/.test(clean(visibleText(n))));
   const minima = new Set(), counts = new Set();
   for (const n of summaries) {
-    const text = clean(n.textContent);
+    const text = clean(visibleText(n));
     for (const m of text.matchAll(/최저\s*(\d{1,3}(?:,\d{3})+|\d+)\s*원/g)) minima.add(Number(m[1].replace(/,/g, '')));
     const c = /\(\s*(\d{1,3}(?:,\d{3})*|\d+)\s*\)|(\d+)\s*개/.exec(text);
     if (c) counts.add(Number((c[1] || c[2]).replace(/,/g, '')));
@@ -227,8 +248,8 @@ export function inspectDocument(arg) {
       triples.add(key);
     }
     const ids = triples.size === 1 && !triples.has('invalid') ? [...triples][0].split(':') : [null, null, null];
-    const grades = new Set(leaves(row).map(n => GRADE.exec(clean(n.textContent))).filter(Boolean).map(m => `${m[1]} - ${m[2]}`));
-    const amounts = new Set(all(row, P.offerPrice).map(n => amount(n.textContent)).filter(v => v != null));
+    const grades = new Set(leaves(row).map(n => GRADE.exec(clean(visibleText(n)))).filter(Boolean).map(m => `${m[1]} - ${m[2]}`));
+    const amounts = new Set(all(row, P.offerPrice).map(n => amount(visibleText(n))).filter(v => v != null));
     const marked = (test) => [row, ...all(row, '*')].some(test);
     let hidden = false;
     for (let x = row; x && x.getAttribute; x = x.parentElement)
@@ -239,14 +260,14 @@ export function inspectDocument(arg) {
       grade: grades.size === 1 ? [...grades][0] : null, gradeConflict: grades.size > 1,
       amount: amounts.size === 1 ? [...amounts][0] : null, amountConflict: amounts.size > 1, amountKind: 'coupon_display',
       disabled: marked(n => n.hasAttribute('disabled') || n.getAttribute('aria-disabled') === 'true' || /(^|[\s_-])disabled($|[\s_-])/i.test(cls(n))),
-      hidden, soldOut: marked(n => /sold-?out|(^|[\s_-])oos($|[\s_-])/i.test(cls(n)) || ((!n.children || !n.children.length) && /^(일시\s*)?품절$/.test(clean(n.textContent)))),
-      option: option ? clean(option.textContent) || null : null });
+      hidden, soldOut: marked(n => /sold-?out|(^|[\s_-])oos($|[\s_-])/i.test(cls(n)) || ((!n.children || !n.children.length) && /^(일시\s*)?품절$/.test(clean(visibleText(n))))),
+      option: option ? clean(visibleText(option)) || null : null });
   }
 
-  const sold = first(scopeRoot, P.soldOut) || first(doc, P.soldOut);
-  if (sold && /품절|판매\s*(종료|중지)|재고\s*없/.test(clean(sold.textContent))) { out.soldOut = true; out.evidence.soldOut = 'sold_out_marker'; }
+  const sold = firstVisible(scopeRoot, P.soldOut) || firstVisible(doc, P.soldOut);
+  if (sold && /품절|판매\s*(종료|중지)|재고\s*없/.test(clean(visibleText(sold)))) { out.soldOut = true; out.evidence.soldOut = 'sold_out_marker'; }
   else {
-    const buy = first(scopeRoot, P.buyable);
+    const buy = firstVisible(scopeRoot, P.buyable);
     if (buy && !(buy.hasAttribute && buy.hasAttribute('disabled'))) { out.soldOut = false; out.evidence.soldOut = 'enabled_buy_button'; }
   }
   return out;

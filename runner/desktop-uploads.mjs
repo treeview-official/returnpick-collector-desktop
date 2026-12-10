@@ -5,6 +5,8 @@ import { SOURCE_URL as returns } from '../src/engine/browser.mjs';
 import { SOURCE_URL as goldbox } from '../src/engine/goldbox.mjs';
 import { SOURCE_URL as specials } from '../src/engine/specials.mjs';
 
+import {checkKind,validateChecks} from './registered-checks.mjs';
+
 const urls={returns,goldbox,specials};
 export function decodeUpload(raw) {
   const {source,data}=JSON.parse(gunzipSync(raw,{maxOutputLength:48*1024*1024}));
@@ -25,7 +27,7 @@ export function decodeUpload(raw) {
 
 export async function receiveDesktopUpload(db,token,fetchImpl=fetch) {
   const endpoint='https://todaykeywords.kr/project/returnpick/collector/worker.php';
-  const post=(suffix,body)=>fetchImpl(endpoint+suffix,{method:'POST',redirect:'error',headers:{'X-RP-Token':token},
+  const post=(suffix,body)=>fetchImpl(endpoint+suffix,{method:'POST',redirect:'error',headers:{'X-RP-Token':token,'X-RP-Checks':checkKind},
     body,signal:AbortSignal.timeout(45000)});
   const res=await post('');
   if (res.status===204) return false;
@@ -34,9 +36,18 @@ export async function receiveDesktopUpload(db,token,fetchImpl=fetch) {
   const id=createHash('sha256').update(raw).digest('hex');
   if (raw.length>8*1024*1024 || id!==res.headers.get('x-rp-receipt')) throw Error('Upload transfer checksum mismatch');
   let batch;
-  try { batch=decodeUpload(raw); } catch { /* Record a permanent input rejection; transient DB errors retry. */ }
+  try {
+    if (res.headers.get('x-rp-kind') === checkKind) {
+      batch=JSON.parse(gunzipSync(raw,{maxOutputLength:512*1024}));
+      if (!Object.hasOwn(urls,batch.source) || batch.data.sourceUrl!==urls[batch.source]) throw Error('Invalid market');
+      validateChecks(batch.source,batch.data);
+    } else batch=decodeUpload(raw);
+  } catch { batch=null; /* Record a permanent input rejection; transient DB errors retry. */ }
   let result={ok:false};
-  if (batch) {
+  if (batch && batch.data.checkKind === checkKind) {
+    const saved = await db.putChecked(batch.source,batch.data,id);
+    result={ok:true,source:batch.source,kind:checkKind,reviewed:batch.data.productCount,saved};
+  } else if (batch) {
     await db.put(batch.source,batch.data);
     result={ok:true, source:batch.source, saved:batch.data.productCount};
   }

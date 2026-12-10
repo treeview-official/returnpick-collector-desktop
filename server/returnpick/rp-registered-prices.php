@@ -41,7 +41,7 @@ foreach ($d['products'] as $p) {
     if (!is_array($p)||!($opt=pc_option($p))||isset($rows[$opt[0]])||($p['sourceKey']??$src)!==$src) pc_invalid();
     $ck=$p['priceCheck']??[];$ts=pc_time($p['observedAt']??null);$prior=pc_time($ck['previousObservedAt']??null);
     if (($ck['kind']??'')!==PC_KIND || !in_array($ck['status']??'',['confirmed','changed'],true) || !$ts || !$prior || $prior>=$ts || $ts<$start || $ts>$finish || pc_time($ck['checkedAt']??null)!==$ts || !array_key_exists('previousListedPrice',$ck) || ($ck['previousListedPrice']!==null && (!is_int($ck['previousListedPrice']) || $ck['previousListedPrice']<=0))) pc_invalid();
-    $fields=$ck['fields']??[];if (!is_array($fields) || !in_array('listedPrice',$fields,true)) pc_invalid();
+    $fields=$ck['fields']??[];if (!is_array($fields) || (!in_array('listedPrice',$fields,true) && !($src==='returns' && in_array('usedLowestPrice',$fields,true)))) pc_invalid();
     $prices=[];
     foreach (PC_FIELDS as $name=>$col) {
         if (!in_array($name,$fields,true)) continue;

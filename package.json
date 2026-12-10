@@ -1,6 +1,6 @@
 {
   "name": "returnpick-collector-desktop",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "반품마켓·골드박스·판매자특가 전체 탭 수집 전용 Windows 앱",
   "author": "ReturnPick",
@@ -22,10 +22,29 @@
     "appId": "kr.returnpick.collector",
     "productName": "ReturnPick Collector",
     "asar": true,
-    "directories": { "output": "release" },
-    "files": ["src/**/*", "package.json", "README.md"],
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "README.md"
+    ],
     "win": {
-      "target": [{ "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "icon": "build/icon.ico",
       "signExecutable": false
     },
@@ -37,7 +56,9 @@
       "deleteAppDataOnUninstall": false,
       "artifactName": "ReturnPick-Collector-${version}-${arch}-setup.${ext}"
     },
-    "portable": { "artifactName": "ReturnPick-Collector-${version}-${arch}-portable.${ext}" },
+    "portable": {
+      "artifactName": "ReturnPick-Collector-${version}-${arch}-portable.${ext}"
+    },
     "publish": null
   }
 }
