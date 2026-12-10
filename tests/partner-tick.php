@@ -64,6 +64,27 @@ try {
     touch($dir.'/pc-partner-online',$then);
     expect_value('idle',rp_partner_tick($config,false,null,$then+1));
     expect_value('ready',rp_partner_json($config['partner_links_file'])['links']['3:10:20']['status']);
+    $later = $then+8*86400;
+    touch($dir.'/pc-partner-online',$later);
+    expect_value('awaiting_pc',rp_partner_tick($config,false,null,$later));
+    $oldJob = rp_pc_relay($dir,'claim',array(),$later)['job'];
+    expect_value($job['source'],$oldJob['source']);
+    $replacement = $api(json_encode(array('coupangUrls'=>array($oldJob['source']))));
+    $replacement['body']['data'][0]['shortenUrl']='https://link.coupang.com/a/fresh';
+    rp_pc_relay($dir,'finish',$oldJob+array('response'=>$replacement),$later);
+    touch($dir.'/pc-partner-online',$later);
+    expect_value('idle',rp_partner_tick($config,false,null,$later+1));
+    expect_value('https://link.coupang.com/a/fresh',rp_partner_target('3:10:20',$config['catalogue_file'],$config['partner_links_file'])['url']);
+    $cache=rp_partner_json($config['partner_links_file']);
+    $cache['links']['3:10:20']['landingUrl']='https://www.coupang.com/vp/products/3?itemId=10&vendorItemId=222';
+    rp_partner_atomic_json($config['partner_links_file'],$cache);
+    $audit=rp_partner_sync($config,array('auditExisting'=>true))['audit'];
+    expect_value(3,$audit['checked']);
+    expect_value(1,$audit['quarantined']);
+    expect_value(1,$audit['matched']);
+    expect_value(2,$audit['review']);
+    expect_value($job['source'],rp_partner_target('3:10:20',$config['catalogue_file'],$config['partner_links_file'])['url']);
+    expect_value(0,rp_partner_sync($config,array('auditExisting'=>true))['audit']['quarantined']);
     echo "Partner queue: passed\n";
 } finally {
     foreach (glob($dir . '/*') as $file) unlink($file);

@@ -24,6 +24,11 @@ function rp_partner_tick($config, $resume = false, $transport = null, $now = nul
     if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) return 'sync_busy';
     try {
         $old = rp_partner_json($file, true);
+        $audit = $old['audit'] ?? null;
+        if (($now ?? time()) - ($audit['at'] ?? 0) >= 86400) {
+            $check = rp_partner_sync($config, array('auditExisting'=>true), null, $now);
+            if (isset($check['audit'])) $audit = $check['audit'];
+        }
         $reason = 'ok';
         if (!$resume && ($old['state'] ?? '') === 'blocked') {
             $reason = $old['reason'];
@@ -56,6 +61,7 @@ function rp_partner_tick($config, $resume = false, $transport = null, $now = nul
             $state = 'unavailable';
         }
         $summary = array('state'=>$state, 'reason'=>$reason, 'at'=>$now ?? time());
+        if ($audit !== null) $summary['audit'] = $audit;
         if ($totals['status'] === 'ok') {
             $summary += array('ready'=>$totals['ready'], 'pending'=>$totals['pendingUrls'], 'review'=>$totals['needsReview']);
         }

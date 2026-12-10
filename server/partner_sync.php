@@ -183,6 +183,38 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
             return $report;
         }
         $pilotVerified = rp_partner_pilot_valid($cache, $catalogue);
+        if (!empty($options['auditExisting'])) {
+            $audit = array('at'=>$clock(),'checked'=>0,'matched'=>0,'review'=>0,'sourceChanged'=>0,'unlisted'=>0,'quarantined'=>0);
+            foreach ($cache['links'] as $productId => &$record) {
+                $source = $catalogue['products'][$productId]['sourceUrl'] ?? null;
+                if (!$source) { $audit['unlisted']++; continue; }
+                if (!is_array($record) || ($record['sourceHash'] ?? '') !== hash('sha256',$source)) {
+                    $audit['sourceChanged']++;
+                    continue; // The resolver already ignores stale records; normal issuance handles the new URL.
+                }
+                $audit['checked']++;
+                if (($record['status'] ?? '') !== 'ready') { $audit['review']++; continue; }
+                $check = rp_partner_landing_check($source,$record['landingUrl'] ?? null);
+                $manual = ($record['validation']['method'] ?? '') === 'manual_browser' &&
+                    !empty($record['validation']['optionsConfirmed']) && !empty($record['validation']['priceConfirmed']);
+                if (!rp_valid_partner_short_url($record['shortenUrl'] ?? null)) $check = 'invalid_short_url';
+                elseif (!rp_partner_option_matches($productId,$source)) $check = 'catalogue_selection_mismatch';
+                elseif ($manual && in_array($check,array('missing_landing','used_context_review'),true)) $check = 'identifiers_match';
+                if ($check === 'identifiers_match') { $audit['matched']++; continue; }
+                $record['status'] = 'needs_review';
+                $record['reason'] = $check;
+                $record['updatedAt'] = gmdate('c',$clock());
+                $audit['quarantined']++;
+                $audit['review']++;
+            }
+            unset($record);
+            if ($audit['quarantined']) {
+                $cache['updatedAt'] = gmdate('c',$clock());
+                rp_partner_atomic_json($file,$cache);
+            }
+            $report['audit'] = $audit;
+            return $report;
+        }
         if (!empty($options['revalidate'])) {
             $report['mode'] = 'revalidate';
             foreach ($cache['links'] as $productId => &$record) {
@@ -195,6 +227,7 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
                     continue;
                 }
                 $check = rp_partner_landing_check($source, $record['landingUrl'] ?? null);
+                if (!rp_partner_option_matches($productId,$source)) $check = 'catalogue_selection_mismatch';
                 $ready = $pilotVerified && $check === 'identifiers_match';
                 $record['status'] = $ready ? 'ready' : 'needs_review';
                 $record['reason'] = $check === 'identifiers_match' && !$pilotVerified ? 'pilot_browser_check' : $check;
@@ -211,6 +244,14 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
         $pending = rp_partner_candidates($catalogue, $cache, $id, !empty($options['retryReview']));
         // A previously reserved PC request may only settle the same unchanged source URL.
         $delivery = $options['desktopDelivery'] ?? null;
+        $refreshId = $options['refreshId'] ?? null;
+        if ($refreshId !== null) {
+            $source = $catalogue['products'][$refreshId]['sourceUrl'] ?? null;
+            $record = $cache['links'][$refreshId] ?? null;
+            if (!$source || ($record['status'] ?? '') !== 'ready' || ($record['validation']['method'] ?? '') === 'manual_browser' ||
+                ($record['sourceHash'] ?? '') !== hash('sha256',$source)) return $report;
+            $pending['urls'] = array($source=>array($refreshId));
+        }
         if ($delivery !== null) $pending['urls'] = array_intersect_key($pending['urls'], array($delivery=>true));
         $report['pendingUrls'] = count($pending['urls']);
         $report['ready'] = $pending['ready'];
@@ -248,6 +289,10 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
                 $report['httpStatus'] = $metadata['httpStatus'];
                 $report['apiCode'] = $metadata['apiCode'];
             } catch (RpPartnerFailure $failure) {
+                if ($refreshId !== null && $delivery !== null && $failure->getMessage() !== 'url_convert_failed') {
+                    $cache['links'][$refreshId]['refreshAttemptAt'] = gmdate('c',$now);
+                    rp_partner_atomic_json($file,$cache);
+                }
                 // Only an explicit conversion rejection for a single URL identifies the failed offer.
                 if (!empty($options['automatic']) && count($urls) === 1 && $failure->getMessage() === 'url_convert_failed') {
                     $source = $urls[0];
@@ -293,9 +338,7 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
                 foreach ($pending['urls'][$source] as $productId) {
                     $offer = $record;
                     if (!empty($options['automatic']) && $ready) {
-                        $tokens = rp_partner_offer_tokens($source);
-                        $ids = array_slice(explode(':', $productId), -3);
-                        if ($ids !== array($tokens['productId'] ?? null, $tokens['itemId'] ?? null, $tokens['vendorItemId'] ?? null)) {
+                        if (!rp_partner_option_matches($productId,$source)) {
                             $offer['status'] = 'needs_review';
                             $offer['reason'] = 'catalogue_selection_mismatch';
                         }

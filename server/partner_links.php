@@ -103,6 +103,11 @@ function rp_partner_offer_tokens($url) {
     }
     return $result;
 }
+function rp_partner_option_matches($id, $url) {
+    $tokens = rp_partner_offer_tokens($url);
+    return $tokens !== null && array_slice(explode(':', (string)$id), -3) ===
+        array($tokens['productId'] ?? null, $tokens['itemId'] ?? null, $tokens['vendorItemId'] ?? null);
+}
 function rp_partner_landing_tokens($url) {
     $direct = rp_partner_offer_tokens($url);
     if ($direct !== null) return $direct;
