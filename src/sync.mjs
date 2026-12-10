@@ -27,14 +27,18 @@ export function validServerUrl(value) {
 }
 
 export class ServerSync extends EventEmitter {
-  constructor({ profile, getServer, log = () => {}, fetchImpl = globalThis.fetch, now = Date.now, timeoutMs = 90000 }) {
+  constructor({ profile, getServer, log = () => {}, fetchImpl = globalThis.fetch, now = Date.now, timeoutMs = 90000,
+    sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), tickMs = 250 }) {
     super();
     this.outboxDir = path.join(profile, 'outbox');
     this.rejectedDir = path.join(this.outboxDir, 'rejected');
     fs.mkdirSync(this.outboxDir, { recursive: true });
     this.getServer = getServer; this.log = log; this.fetch = fetchImpl; this.now = now; this.timeoutMs = timeoutMs;
+    this.sleep = sleep; this.tickMs = tickMs;
     this.failures = 0; this.nextAttemptAt = 0;
-    this.pendingReceipt = null;
+    this.pendingReceipt = null; this.flushing = null;
+    // Small in-memory ledger of outcomes seen by this process: a missing file alone never counts as delivered.
+    this.receipts = new Map(); this.meta = new Map();
     this.lastUploadAt = null; this.lastUploadError = null; this.lastPollAt = null; this.lastPollError = null;
   }
   // Capability belongs only to this server and credential, not to the last server visited by the app.
@@ -64,9 +68,27 @@ export class ServerSync extends EventEmitter {
     const file = path.join(this.outboxDir, `${String(this.now()).padStart(15, '0')}-${data.runId}${suffix}.json.gz`);
     fs.writeFileSync(file + '.tmp', body);
     fs.renameSync(file + '.tmp', file);
-    this.nextAttemptAt = 0;
+    const name = path.basename(file);
+    this.receipts.delete(name); this.meta.set(name, { source, runId: data.runId });
+    // No backoff reset here: a new file must not bypass a retry window or a pending DB receipt.
     this.changed();
     return file;
+  }
+  remember(name, status, extra = {}) {
+    this.receipts.delete(name); this.meta.delete(name);
+    this.receipts.set(name, { status, ...extra });
+    if (this.receipts.size > 256) this.receipts.delete(this.receipts.keys().next().value);
+  }
+  runOf(name, payload) {
+    if (!this.meta.has(name)) {
+      const { source, data } = JSON.parse(zlib.gunzipSync(payload, { maxOutputLength: 64 * 1024 * 1024 }));
+      this.meta.set(name, { source, runId: data?.runId });
+    }
+    return this.meta.get(name);
+  }
+  routable(name) {
+    const verified = name.match(/\.verified-([a-f0-9]{64})\.json\.gz$/);
+    return !verified || (verified[1] === targetId(this.getServer()) && this.capabilities.includes(PRICE_CHECK));
   }
 
   async request(file, query, body, gzip = false) {
@@ -79,7 +101,8 @@ export class ServerSync extends EventEmitter {
     });
     let json = null;
     try { json = await response.json(); } catch {}
-    if (response.status === 202 && json?.pending === true && /^[a-f0-9]{64}$/.test(json.receipt)) return json;
+    // Any 202 (or pending flag) means "not yet in the DB"; nothing else from that body is trusted.
+    if (response.status === 202 || json?.pending === true) return { pending: true, receipt: /^[a-f0-9]{64}$/.test(json?.receipt) ? json.receipt : null };
     if (!response.ok || !json?.ok) {
       const error = new Error(`서버 응답 ${response.status}${json?.error ? ' · ' + json.error : ''}`);
       error.status = response.status;
@@ -89,37 +112,47 @@ export class ServerSync extends EventEmitter {
   }
 
   // Sends queued runs oldest first. Retries with backoff; a rejected (4xx except 401/408/429) file is set aside.
-  async flush(force = false) {
-    if (!this.configured() || this.flushing) return this.status();
-    if (!force && this.now() < this.nextAttemptAt) return this.status();
-    this.flushing = true;
-    try {
+  // Single-flight: a call during a running flush joins it instead of reporting early.
+  flush(force = false) {
+    if (this.flushing) return this.flushing;
+    if (!this.configured() || (!force && this.now() < this.nextAttemptAt)) return Promise.resolve(this.status());
+    this.flushing = this.drain().catch(error => { this.lastUploadError = error.message; this.nextAttemptAt = this.now() + 60000; })
+      .finally(() => { this.flushing = null; this.changed(); }).then(() => this.status());
+    return this.flushing;
+  }
+  async drain() {
       for (const name of this.pending()) {
         const file = path.join(this.outboxDir, name);
+        // Never send a price-only check to an old full-row ingest endpoint, including after restart.
+        if (!this.routable(name)) continue;
+        const verified = name.includes('.verified-');
         try {
           const payload=fs.readFileSync(file);
           const id=createHash('sha256').update(payload).digest('hex');
           let result;
-          const verified = name.match(/\.verified-([a-f0-9]{64})\.json\.gz$/);
           if (verified) {
-            // Never send a price-only check to an old full-row ingest endpoint, including after restart.
-            if (verified[1] !== targetId(this.getServer()) || !this.capabilities.includes(PRICE_CHECK)) continue;
             result = await this.request('rp-registered-prices.php','',payload,true);
-            if (!result.pending && (result.kind !== PRICE_CHECK || !Number.isSafeInteger(result.reviewed) || result.reviewed < 1 || result.reviewed > 8 ||
-                !Number.isSafeInteger(result.saved) || result.saved < 0 || result.saved > result.reviewed)) throw Error('가격 점검 저장 확인을 기다리는 중입니다.');
+            if (!result.pending && (!Number.isSafeInteger(result.reviewed) || result.reviewed < 1 || result.reviewed > 8 || result.saved > result.reviewed))
+              throw Error('가격 점검 저장 확인을 기다리는 중입니다.');
           } else {
             if (this.pendingReceipt === id) result=await this.request('rp-ingest.php','receipt='+id,'{}');
             if (!result || result.missing) result=await this.request('rp-ingest.php','',payload,true);
           }
-          if (result.pending && result.receipt===id) {
-            this.pendingReceipt=id;
-            this.lastUploadError=null;
+          if (result.pending) {
+            // Our receipt: ask by receipt next time. Missing/foreign receipt: still only waiting, re-offer later (server dedups by hash).
+            const ours = result.receipt===id;
+            this.pendingReceipt=ours ? id : 'unmatched';
+            this.lastUploadError=ours ? null : 'DB 저장 확인 응답을 기다리는 중입니다.';
             this.nextAttemptAt=this.now()+30000;
             break;
           }
-          if (!result.ok || !SOURCES.includes(result.source) || !Number.isSafeInteger(result.saved) || result.saved<(verified ? 0 : 1))
+          // Only a receipt for this exact run, source, kind and payload counts; zero saved is allowed only for checks.
+          const run = this.runOf(name, payload);
+          if (!result.ok || result.source !== run.source || (result.runId ?? run.runId) !== run.runId || (result.receipt ?? id) !== id ||
+              (result.kind ?? null) !== (verified ? PRICE_CHECK : null) || !Number.isSafeInteger(result.saved) || result.saved<(verified ? 0 : 1))
             throw Error('DB 저장 확인 응답을 기다리는 중입니다.');
           this.pendingReceipt=null;
+          this.remember(name, 'confirmed', { source: run.source, saved: result.saved, reviewed: verified ? result.reviewed : null });
           fs.rmSync(file, { force: true });
           this.failures = 0; this.nextAttemptAt = 0;
           this.lastUploadAt = new Date(this.now()).toISOString(); this.lastUploadError = null;
@@ -130,6 +163,7 @@ export class ServerSync extends EventEmitter {
             this.pendingReceipt = null;
             fs.mkdirSync(this.rejectedDir, { recursive: true });
             fs.renameSync(file, path.join(this.rejectedDir, name));
+            this.remember(name, 'rejected', { error: error.message });
             this.lastUploadError = `서버가 거부해 보류함: ${error.message}`;
             this.log(this.lastUploadError);
             await this.event('error', `업로드 거부(${name}): ${error.message}`);
@@ -144,8 +178,40 @@ export class ServerSync extends EventEmitter {
           break;
         }
       }
-    } finally { this.flushing = false; this.changed(); }
-    return this.status();
+  }
+
+  // Resolves only when every file returned by enqueue() has a verified DB receipt (or a definite non-success).
+  // Never forces a send: respects retry backoff and the 30 s pending-receipt window, joins a running flush,
+  // and checks shouldStop every tick so a stop returns promptly even if the network hangs.
+  async waitForUploads(files, { shouldStop = () => false, onWaiting = () => {} } = {}) {
+    const outbox = path.resolve(this.outboxDir);
+    const names = [].concat(files ?? []).map(file => typeof file === 'string' && path.dirname(path.resolve(file)) === outbox &&
+      /^[\w.-]+\.json\.gz$/.test(path.basename(file)) ? path.basename(file) : null);
+    let last = '';
+    for (;;) {
+      const states = names.map(name => !name ? 'unknown' :
+        this.receipts.get(name)?.status ?? (fs.existsSync(path.join(outbox, name)) ? 'pending' : 'unknown'));
+      const count = state => states.filter(s => s === state).length;
+      const waiting = names.filter((name, i) => states[i] === 'pending');
+      const progress = () => ({ pending: waiting.length, reason: this.flushing ? 'uploading' : waiting.some(name => !this.routable(name)) ? 'capability' :
+        this.pendingReceipt ? 'db-pending' : this.failures ? 'retry' : 'queued', nextAttemptAt: this.nextAttemptAt || null });
+      // Server-reported counts of the confirmed files only (null when absent), so a 0-row CAS result never reads as a change.
+      const sum = key => names.reduce((total, name) => { const n = this.receipts.get(name)?.[key];
+        return Number.isSafeInteger(n) ? (total ?? 0) + n : total; }, null);
+      const done = status => ({ status, total: names.length, confirmed: count('confirmed'), rejected: count('rejected'),
+        saved: sum('saved'), reviewed: sum('reviewed'), ...progress(), error: status === 'confirmed' ? null : names.map(name => this.receipts.get(name)?.error).find(Boolean) ?? this.lastUploadError });
+      if (!names.length || count('unknown')) return done('unconfirmed');
+      if (count('rejected')) return done('rejected');
+      if (!waiting.length) return done('confirmed');
+      if (shouldStop()) return done('stopped');
+      if (!this.configured()) return done('unconfigured');
+      // Only start a flush that can send one of these files; otherwise just tick (an instant no-op flush must not spin).
+      if (!this.flushing && this.now() >= this.nextAttemptAt && waiting.some(name => this.routable(name))) this.flush();
+      const update = progress(), key = JSON.stringify(update);
+      if (key !== last) { last = key; try { onWaiting(update); } catch {} }
+      await Promise.race([this.flushing, this.sleep(this.tickMs)].filter(Boolean));
+      await new Promise(resolve => setImmediate(resolve));   // always yield to timers/IO between checks
+    }
   }
 
   async poll(state) {
