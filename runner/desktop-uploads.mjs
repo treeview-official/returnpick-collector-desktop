@@ -9,7 +9,7 @@ const urls={returns,goldbox,specials};
 export function decodeUpload(raw) {
   const {source,data}=JSON.parse(gunzipSync(raw,{maxOutputLength:48*1024*1024}));
   if (!Object.hasOwn(urls,source) || data.sourceUrl!==urls[source] || (data.sourceKey && data.sourceKey!==source) ||
-      data.origin || !/^[\w-]{1,128}$/.test(data.runId || '') || Date.parse(data.finishedAt)>Date.now() ||
+      data.origin || data.checkKind !== undefined || !/^[\w-]{1,128}$/.test(data.runId || '') || Date.parse(data.finishedAt)>Date.now() ||
       data.status!==(data.collectionComplete?'complete':'partial')) throw Error('Invalid desktop run');
   validateBatch(source,data);
   if (data.collectionComplete) {

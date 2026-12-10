@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('collector', {
   settings: value => ipcRenderer.invoke('collector:settings', value),
   start: resume => ipcRenderer.invoke('collector:start', resume === true),
   stop: () => ipcRenderer.invoke('collector:stop'),
+  checkRegistered: () => ipcRenderer.invoke('collector:checkRegistered'),
   selectFolder: () => ipcRenderer.invoke('collector:selectFolder'),
   openFolder: () => ipcRenderer.invoke('collector:openFolder'),
   showBrowser: () => ipcRenderer.invoke('collector:showBrowser'),

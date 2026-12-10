@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto';
 
 export const RETRY_MINUTES = [1, 2, 5, 10, 30, 60];
 const SOURCES = ['returns', 'goldbox', 'specials'];
+const PRICE_CHECK = 'registered_price_check_v1';
+const targetId = s => createHash('sha256').update(JSON.stringify([s.serverUrl,s.token])).digest('hex');
 
 export function endpoint(serverUrl, file, query = '') {
   const base = new URL(serverUrl.endsWith('/') ? serverUrl : serverUrl + '/');
@@ -35,6 +37,8 @@ export class ServerSync extends EventEmitter {
     this.pendingReceipt = null;
     this.lastUploadAt = null; this.lastUploadError = null; this.lastPollAt = null; this.lastPollError = null;
   }
+  // Capability belongs only to this server and credential, not to the last server visited by the app.
+  get capabilities() { return this.peer === targetId(this.getServer()) && this.peerUntil > this.now() ? [PRICE_CHECK] : []; }
   configured() { const s = this.getServer(); return !!(s.enabled !== false && s.serverUrl && s.token); }
   pending() {
     try { return fs.readdirSync(this.outboxDir).filter(name => name.endsWith('.json.gz')).sort(); } catch { return []; }
@@ -50,8 +54,13 @@ export class ServerSync extends EventEmitter {
   enqueue(source, data) {
     if (!SOURCES.includes(source) || !/^[\w-]+$/.test(data.runId || '')) throw new Error('업로드할 수집 정보가 올바르지 않습니다.');
     const server = this.getServer();
+    const check = data.checkKind === PRICE_CHECK;
+    if (data.checkKind && !check) throw Error('지원하지 않는 점검 형식입니다.');
+    if (check && (!this.configured() || !this.capabilities.includes(PRICE_CHECK) || data.collectionComplete !== false || data.status !== 'partial'))
+      throw Error('등록 가격 점검 수신이 확인된 서버에만 보낼 수 있습니다.');
     const body = zlib.gzipSync(JSON.stringify({ agent: server.agent || 'collector', source, data }));
-    const file = path.join(this.outboxDir, `${String(this.now()).padStart(15, '0')}-${data.runId}.json.gz`);
+    const suffix = check ? `.verified-${targetId(server)}` : '';
+    const file = path.join(this.outboxDir, `${String(this.now()).padStart(15, '0')}-${data.runId}${suffix}.json.gz`);
     fs.writeFileSync(file + '.tmp', body);
     fs.renameSync(file + '.tmp', file);
     this.nextAttemptAt = 0;
@@ -90,17 +99,24 @@ export class ServerSync extends EventEmitter {
           const payload=fs.readFileSync(file);
           const id=createHash('sha256').update(payload).digest('hex');
           let result;
-          if (this.pendingReceipt === id)
-            result=await this.request('rp-ingest.php','receipt='+id,'{}');
-          if (!result || result.missing)
-            result=await this.request('rp-ingest.php','',payload,true);
+          const verified = name.match(/\.verified-([a-f0-9]{64})\.json\.gz$/);
+          if (verified) {
+            // Never send a price-only check to an old full-row ingest endpoint, including after restart.
+            if (verified[1] !== targetId(this.getServer()) || !this.capabilities.includes(PRICE_CHECK)) continue;
+            result = await this.request('rp-registered-prices.php','',payload,true);
+            if (result.kind !== PRICE_CHECK || !Number.isSafeInteger(result.reviewed) || result.reviewed < 1 || result.reviewed > 8 ||
+                !Number.isSafeInteger(result.saved) || result.saved < 0 || result.saved > result.reviewed) throw Error('가격 점검 저장 확인을 기다리는 중입니다.');
+          } else {
+            if (this.pendingReceipt === id) result=await this.request('rp-ingest.php','receipt='+id,'{}');
+            if (!result || result.missing) result=await this.request('rp-ingest.php','',payload,true);
+          }
           if (result.pending && result.receipt===id) {
             this.pendingReceipt=id;
             this.lastUploadError=null;
             this.nextAttemptAt=this.now()+30000;
             break;
           }
-          if (!result.ok || !SOURCES.includes(result.source) || !Number.isSafeInteger(result.saved) || result.saved<1)
+          if (!result.ok || !SOURCES.includes(result.source) || !Number.isSafeInteger(result.saved) || result.saved<(verified ? 0 : 1))
             throw Error('DB 저장 확인 응답을 기다리는 중입니다.');
           this.pendingReceipt=null;
           fs.rmSync(file, { force: true });
@@ -133,11 +149,14 @@ export class ServerSync extends EventEmitter {
   async poll(state) {
     if (!this.configured()) return [];
     try {
+      const peer = targetId(this.getServer());
       const result = await this.request('rp-agent.php', 'action=poll', JSON.stringify({ agent: this.getServer().agent, state: { ...state, outbox: this.pending().length } }));
+      this.peer = result.capabilities?.includes?.(PRICE_CHECK) && Array.isArray(result.capabilities) ? peer : null;
+      this.peerUntil = this.now() + 120000;
       this.lastPollAt = new Date(this.now()).toISOString(); this.lastPollError = null;
       return Array.isArray(result.commands) ? result.commands : [];
     } catch (error) {
-      this.lastPollError = error.message;
+      this.peer = null; this.lastPollError = error.message;
       return [];
     } finally { this.changed(); }
   }

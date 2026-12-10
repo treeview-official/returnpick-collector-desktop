@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 let state, toastTimer, queue = Promise.resolve(), serverFormDirty = false;
 const labels = { idle: '준비됨', running: '수집 중', stopping: '저장 준비 중', complete: '수집 완료', partial: '부분 저장', error: '확인 필요' };
-const sourceLabels = { returns: '반품마켓', goldbox: '골드박스', specials: '판매자특가' };
+const sourceLabels = { returns: '반품마켓', goldbox: '골드박스', specials: '판매자특가', registered: '등록 링크 가격 점검' };
 const time = value => new Date(value).toLocaleTimeString('ko-KR', { hour12: false, hour: '2-digit', minute: '2-digit' });
 function renderServer(server, config) {
   const status = $('server-status');
@@ -36,14 +36,19 @@ function render(next) {
   });
   $('all').checked = all;
   $('repeat').checked = config.repeat; $('interval').value = config.intervalMinutes; $('pause').value = config.pauseMs; $('autorun').checked = config.autoRun;
-  for (const id of ['all', 'repeat', 'interval', 'pause', 'choose']) $(id).disabled = busy;
-  $('status').textContent = (labels[state.phase] || state.phase) + (busy && state.currentSource ? ` · ${sourceLabels[state.currentSource]}` : '');
+  $('check-registered-prices').checked = config.checkRegisteredPrices === true;
+  for (const id of ['all', 'repeat', 'interval', 'pause', 'choose', 'check-registered-prices']) $(id).disabled = busy;
+  $('status').textContent = (labels[state.phase] || state.phase) + (busy && state.currentSource && sourceLabels[state.currentSource] ? ` · ${sourceLabels[state.currentSource]}` : '');
   $('status').className = 'status ' + state.phase;
   $('action').textContent = state.lastAction;
   $('count').textContent = (state.phase === 'idle' ? (all ? Object.values(state.lastResults).reduce((sum, r) => sum + (r?.count || 0), 0) : saved?.count || 0) : state.count).toLocaleString();
-  $('start').disabled = busy; $('stop').disabled = !busy && !state.nextRunAt;
+  $('start').disabled = busy; $('check-registered').disabled = busy; $('stop').disabled = !busy && !state.nextRunAt;
   $('resume').disabled = busy || !saved?.resumable;
-  $('browser').disabled = !busy;
+  $('browser').disabled = !busy || state.currentSource === 'registered';
+  const check = state.registered?.lastRun;
+  const note = $('registered-summary');
+  note.hidden = !check;
+  if (check) note.textContent = `최근 등록 링크 점검 · 가격 변경 ${check.changed || 0} · 동일 ${check.confirmed || 0} · 옵션 표시가만 확인 ${check.offerVerified || 0} · 건너뜀 ${check.skipped || 0} · 오류 ${check.errors || 0}`;
   $('activity').classList.toggle('active', busy);
   $('saved').textContent = all ? Object.entries(state.lastResults).map(([key, r]) => `${sourceLabels[key]} ${r.count.toLocaleString()}`).join(' · ') || '기록 없음'
     : saved ? `${time(saved.updatedAt)} · ${saved.complete ? '전체 수집' : '부분 결과'} ${saved.count.toLocaleString()}개` : '이 목록의 기록이 없습니다';
@@ -85,6 +90,8 @@ $('server-test').addEventListener('click', () => action(async () => { const next
 $('server-flush').addEventListener('click', () => action(async () => { const next = await window.collector.flushOutbox(); render(next); toast(next.server.outbox ? `아직 ${next.server.outbox}건 대기 중` : '대기 중인 업로드가 없습니다.'); }));
 $('start').addEventListener('click', () => action(() => window.collector.start(false)));
 $('resume').addEventListener('click', () => action(() => window.collector.start(true)));
+$('check-registered-prices').addEventListener('change', () => action(() => window.collector.settings({ checkRegisteredPrices: $('check-registered-prices').checked })));
+$('check-registered').addEventListener('click', () => action(async () => { if (!state?.server.configured) toast('점검 결과는 내 PC에 저장합니다. 서버 반영은 전용 수신 기능이 연결된 경우에만 가능합니다.'); await window.collector.checkRegistered(); }));
 $('stop').addEventListener('click', () => action(() => window.collector.stop()));
 $('choose').addEventListener('click', () => action(() => window.collector.selectFolder()));
 $('open').addEventListener('click', () => action(() => window.collector.openFolder()));

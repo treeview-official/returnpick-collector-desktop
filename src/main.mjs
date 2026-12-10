@@ -71,6 +71,8 @@ else {
   handle('settings', value => collector.settings(value));
   handle('start', resume => collector.start(resume === true));
   handle('stop', () => collector.stop());
+  // Manual only, fixed action: the renderer cannot pass URLs or any argument.
+  handle('checkRegistered', () => collector.checkRegistered());
   handle('showBrowser', () => collector.showBrowser());
   handle('flushOutbox', async () => { await collector.sync.flush(true); return collector.snapshot(); });
   handle('testServer', async () => { await collector.pollServer(); return collector.snapshot(); });
@@ -142,9 +144,10 @@ else {
         const state = await window.collector.state();
         await window.collector.settings({ sourceKey: 'specials' });
         const specials = (await window.collector.state()).config.sourceKey === 'specials' && document.querySelector('[data-source="specials"]');
-        return { bridge: !!state.config, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
+        const registeredButton = document.getElementById('check-registered'), registeredToggle = document.getElementById('check-registered-prices');
+        return { bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
       })()`);
-      if (!result.bridge || !result.specials || !result.nodeBlocked || result.overflow) throw new Error(JSON.stringify(result));
+      if (!result.bridge || !result.registeredControls || !result.registeredDefaultOff || !result.specials || !result.nodeBlocked || result.overflow) throw new Error(JSON.stringify(result));
       // Hidden-window test runs may suspend animation frames; keep this wait bounded.
       await Promise.race([window.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))'), new Promise(resolve => setTimeout(resolve, 1500))]);
       let png;

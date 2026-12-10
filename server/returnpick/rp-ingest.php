@@ -15,6 +15,7 @@ $data = $body['data'] ?? null;
 $agent = rp_str($body['agent'] ?? null, 64);
 if (!in_array($source, RP_SOURCES, true)) rp_json(400, ['ok' => false, 'error' => 'source 값이 올바르지 않습니다.']);
 if (!is_array($data) || !is_array($data['products'] ?? null)) rp_json(400, ['ok' => false, 'error' => 'data.products 가 없습니다.']);
+if (isset($data['checkKind'])) rp_json(422, ['ok' => false, 'error' => 'Use the dedicated price-check endpoint.']);
 $runId = (string)($data['runId'] ?? '');
 if (!preg_match('/^[\w-]{1,100}$/', $runId)) rp_json(400, ['ok' => false, 'error' => 'runId 가 올바르지 않습니다.']);
 

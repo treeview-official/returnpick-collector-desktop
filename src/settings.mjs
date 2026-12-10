@@ -8,7 +8,9 @@ export const PRODUCTION_UPLOAD = 'https://todaykeywords.kr/project/returnpick/co
 // Options that may change while a collection is running.
 export const SERVER_KEYS = ['serverUrl', 'token', 'agent', 'uploadEnabled', 'autoRun'];
 export const defaults = Object.freeze({ sourceKey: 'returns', intervalMinutes: 60, repeat: false, pauseMs: 3000, scrollPixels: 650,
-  autoRun: false, serverUrl: PRODUCTION_UPLOAD, agent: 'home-pc', uploadEnabled: true });
+  autoRun: false, serverUrl: PRODUCTION_UPLOAD, agent: 'home-pc', uploadEnabled: true,
+  // 4th stage after a normal collection: re-check prices of already registered links. Off unless the user turns it on.
+  checkRegisteredPrices: false });
 
 export function validateSettings(value, previous = defaults) {
   if (!value || typeof value !== 'object') throw new Error('설정 형식이 올바르지 않습니다.');
@@ -23,6 +25,7 @@ export function validateSettings(value, previous = defaults) {
   }
   if ('repeat' in value) result.repeat = value.repeat === true;
   if ('autoRun' in value) result.autoRun = value.autoRun === true;
+  if ('checkRegisteredPrices' in value) result.checkRegisteredPrices = value.checkRegisteredPrices === true;
   if ('uploadEnabled' in value) result.uploadEnabled = value.uploadEnabled !== false;
   if ('pauseMs' in value) {
     if (!Number.isInteger(value.pauseMs) || value.pauseMs < 3000 || value.pauseMs > 10000) throw new Error('수집 간격은 3~10초입니다.');
