@@ -53,7 +53,11 @@ function renderServer(server, config, locked) {
   const pipeline=$('preflight-status'), p=server.preflight?.progress;
   if(pipeline) {
     pipeline.hidden=!enabled;
-    pipeline.textContent='수집 → PC 딥링크 검증 → 업로드 · PC 재시도 대기 '+(server.preflight?.waiting||0)+'개'+
+    const auto=server.autoLinks, ap=auto?.progress;
+    pipeline.textContent=auto ? '수집 → 서버 저장 · 딥링크는 따로 자동 변환 · '+(auto.running
+        ? (ap ? `진행 ${(ap.applied+ap.failed).toLocaleString()}/${ap.total.toLocaleString()}개 · 반영 ${ap.applied.toLocaleString()}개 · ${ap.step||''}` : '준비 중')
+        : '다음 확인 '+(auto.nextAt ? new Date(auto.nextAt).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'}) : '-'))
+      : '수집 → PC 딥링크 검증 → 업로드 · PC 재시도 대기 '+(server.preflight?.waiting||0)+'개'+
       (p?' | '+sourceLabels[p.source]+' '+p.total+'개 중 재사용 '+p.reuse+'개 · 신규 발급 '+p.issued+'개 · 미통과 '+p.held+'개 '+p.note:'');
   }
   const links = server.partnerLinks;

@@ -16,7 +16,10 @@ export const defaults = Object.freeze({ sourceKey: 'returns', intervalMinutes: 6
   // 4th stage after a normal collection: re-check prices of already registered links. Off unless the user turns it on.
   checkRegisteredPrices: false,
   // 5th stage after stage 4 in the sequential round: Rocket Fresh category. Off unless the user turns it on.
-  collectRocketFresh: false });
+  collectRocketFresh: false,
+  // Off: every collection is uploaded as collected and deep links are converted separately in the background.
+  // On (1.5.3-1.5.7 behaviour): rows are uploaded only after this PC issued and verified their links.
+  linkPreflight: false });
 
 export function validateSettings(value, previous = defaults) {
   if (!value || typeof value !== 'object') throw new Error('설정 형식이 올바르지 않습니다.');
@@ -33,6 +36,7 @@ export function validateSettings(value, previous = defaults) {
   if ('autoRun' in value) result.autoRun = value.autoRun === true;
   if ('checkRegisteredPrices' in value) result.checkRegisteredPrices = value.checkRegisteredPrices === true;
   if ('collectRocketFresh' in value) result.collectRocketFresh = value.collectRocketFresh === true;
+  if ('linkPreflight' in value) result.linkPreflight = value.linkPreflight === true;
   if ('uploadEnabled' in value) result.uploadEnabled = value.uploadEnabled !== false;
   if ('pauseMs' in value) {
     if (!Number.isInteger(value.pauseMs) || value.pauseMs < 3000 || value.pauseMs > 10000) throw new Error('수집 간격은 3~10초입니다.');

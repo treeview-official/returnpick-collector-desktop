@@ -97,7 +97,7 @@ else {
   window.on('close', async event => {
     if (closing) return;
     event.preventDefault();
-    if (collector.dbLinks.busy) {
+    if (collector.dbLinks.busy && !collector.autoLinks) {
       await dialog.showMessageBox(window,{type:'info',message:'DB 링크 작업이 진행 중입니다. 기존 DB 링크 탭에서 처리 중지를 누른 뒤 종료해주세요.'});
       return;
     }

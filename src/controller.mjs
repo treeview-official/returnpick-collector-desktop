@@ -158,7 +158,10 @@ export class Collector extends EventEmitter {
     }
     try { this.state.registered = registeredStatus(profile); } catch { this.state.registered = { cooldown: null, lastRun: null }; }
     this.refreshFreshStatus();
-    this.sync = new ServerSync({ profile, linkQueue:new LinkQueue(profile,()=>this.partnerKeys,()=>this.stopRequested && !!this.running), log: message => this.log(message),
+    // Deep links no longer gate uploads unless linkPreflight is on; see autoLinks below.
+    if (!this.config.linkPreflight) this.retireLinkWait();
+    this.autoLinks = null; this.nextAutoLinksAt = Date.now() + 60000; this.lastAutoLinksNote = null;
+    this.sync = new ServerSync({ profile, linkQueue:this.config.linkPreflight ? new LinkQueue(profile,()=>this.partnerKeys,()=>this.stopRequested && !!this.running) : null, log: message => this.log(message),
       getServer: () => ({ serverUrl: this.config.serverUrl, token: this.token, agent: this.config.agent, enabled: this.config.uploadEnabled }) });
     this.sync.on('change', () => this.publish());
     this.timer = setInterval(() => { this.schedule(); this.sync.flush(); }, 10000);
@@ -191,12 +194,51 @@ export class Collector extends EventEmitter {
     this.pollServer();
     return this.snapshot();
   }
+  // Rows held by the old upload-time link check are superseded by the next collection; keep them aside, never upload twice.
+  retireLinkWait() {
+    const outbox = path.join(this.profile, 'outbox');
+    if (!fs.existsSync(outbox)) return;
+    try {
+      for (const name of fs.readdirSync(outbox)) if (/\.json\.gz\.links(?:\.ready|\.rest)?$/.test(name)) fs.rmSync(path.join(outbox, name), { force: true });
+      const wait = path.join(outbox, 'link-wait');
+      if (fs.existsSync(wait) && fs.readdirSync(wait).length) {
+        fs.renameSync(wait, path.join(outbox, 'link-wait-retired-' + Date.now()));
+        this.log('업로드 전 딥링크 확인을 끄고 보류분을 보관 폴더로 옮겼습니다. 다음 수집부터 전체 목록을 바로 올립니다.');
+      }
+    } catch (error) { console.error('link-wait retire failed', error.message); }
+  }
+  // Background deep-link conversion, independent of collection: fill every published option without a verified link,
+  // goldbox -> specials -> Fresh -> returns, paced by the shared 100-calls-per-hour quota. Re-checked every 10 minutes.
+  maybeAutoLinks(now = Date.now()) {
+    if (this.config.linkPreflight || this.autoLinks || this.dbLinks.busy || now < this.nextAutoLinksAt || !this.sync.configured() || !validKeys(this.partnerKeys)) return null;
+    this.autoLinks = (async () => {
+      try {
+        await this.dbLinkAction('fillAll', null);
+        const p = this.dbLinks.progress;
+        const note = p ? `딥링크 자동 변환 · 대상 ${p.total}개 · 반영 ${p.applied}개 · 보류 ${p.failed}개 · 호출 ${p.calls}회` : null;
+        if (note && (p.applied || p.failed || p.calls)) this.log(note);
+        this.lastAutoLinksNote = null;
+      } catch (error) {
+        if (this.lastAutoLinksNote !== error.message) this.log('딥링크 자동 변환 대기: ' + error.message);
+        this.lastAutoLinksNote = error.message;
+      } finally {
+        this.autoLinks = null; this.nextAutoLinksAt = Date.now() + 10 * 60000; this.publish();
+      }
+    })();
+    this.publish();
+    return this.autoLinks;
+  }
   dbLinkAction(action,ids) {
     if (['view','progress','stop','local','all'].includes(action)) return this.dbLinks.run(action);
     if (!this.sync.configured()) throw Error('서버 자동 저장 연결을 먼저 설정해주세요.');
     return this.dbLinks.run(action,ids,partnerRelay({serverUrl:this.config.serverUrl,token:this.token},this.partnerKeys),this.partnerKeys);
   }
-  snapshot() { return { ...this.state, appVersion: this.version, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys), freshSupported: this.sync.capabilities.includes(FRESH_KIND) } }; }
+  snapshot() {
+    const p = this.autoLinks ? this.dbLinks.progress : null;
+    const autoLinks = this.config.linkPreflight ? null : { running: !!this.autoLinks, nextAt: this.autoLinks ? null : this.nextAutoLinksAt,
+      progress: p ? { total: p.total, applied: p.applied, failed: p.failed, calls: p.calls, step: p.step, waitUntil: p.waitUntil } : null };
+    return { ...this.state, appVersion: this.version, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), autoLinks, tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys), freshSupported: this.sync.capabilities.includes(FRESH_KIND) } };
+  }
   freshGateFile() { return path.join(this.profile, 'checkpoints', 'rocketfresh-gate.json'); }
   // Bounded, secret-free status for the renderer: only the cooldown end and a short reason code.
   refreshFreshStatus(engine = this.freshEngine) {
@@ -741,7 +783,10 @@ export class Collector extends EventEmitter {
       const commands = await this.sync.poll({ phase: this.state.phase, source: this.state.currentSource || this.config.sourceKey, count: this.state.count,
         lastAction: this.state.lastAction, nextRunAt: this.state.nextRunAt ? new Date(this.state.nextRunAt).toISOString() : null,
         repeat: this.config.repeat, version: this.version });
-      if (!this.sync.lastPollError && !this.dbLinks.busy && !this.sync.flushing && !this.sync.pending().length && !this.running && validKeys(this.partnerKeys)) {
+      // With the upload-time link check off, server-assigned single links never wait for collection or the batch fill
+      // (an unclaimed job would still spend a quota slot). With it on, collection keeps priority as before.
+      const partnerIdle = !this.config.linkPreflight || (!this.dbLinks.busy && !this.sync.flushing && !this.sync.pending().length && !this.running);
+      if (!this.sync.lastPollError && partnerIdle && validKeys(this.partnerKeys)) {
         try {
           const note = await runPartnerWork({profile:this.profile,server:{serverUrl:this.config.serverUrl,token:this.token},keys:this.partnerKeys});
           if (note) this.log(note);
@@ -766,11 +811,14 @@ export class Collector extends EventEmitter {
         } catch (error) { result = 'error: ' + error.message; }
         await this.sync.ack(command.id, result);
       }
+      if (!this.sync.lastPollError) this.maybeAutoLinks();
     } finally { this.polling = false; }
   }
   showBrowser() { (this.freshContext?.page?.() || this.page)?.show?.(); }
   async shutdown() {
     clearInterval(this.timer); clearInterval(this.pollTimer); clearTimeout(this.firstPoll);
+    this.nextAutoLinksAt = Infinity;
+    if (this.autoLinks) { this.dbLinks.run('stop'); await Promise.race([this.autoLinks, new Promise(resolve => setTimeout(resolve, 15000))]); }
     this.stop(); if (this.running) await this.running;
   }
 }
