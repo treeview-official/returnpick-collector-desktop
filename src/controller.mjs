@@ -9,10 +9,103 @@ import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
 import { ServerSync } from './sync.mjs';
 import { runPartnerWork, validKeys } from './partner-worker.mjs';
-import { SOURCES, LABELS, defaults, validateSettings, SERVER_KEYS } from './settings.mjs';
-import { runRegisteredCheck, registeredStatus, uploadGate } from './registered-stage.mjs';
+import { SOURCES, COLLECTABLE, FRESH, FRESH_KIND, LABELS, defaults, validateSettings, SERVER_KEYS } from './settings.mjs';
+import { runRegisteredCheck, registeredStatus, uploadGate, loadLedger, EXPORT_FOLDER } from './registered-stage.mjs';
 
 export { defaults, validateSettings };
+
+// ---------- Rocket Fresh (stage 5) access safety, shared with the registered price check (stage 4) ----------
+// Any Coupang access restriction (401/403/429/captcha) seen by either stage pauses every later attempt of both.
+export const FRESH_BLOCK_MIN_MS = 24 * 3600000;
+// Engine contract: Retry-After is honoured exactly up to 730 days; longer or unreadable values are a manual hold.
+export const FRESH_RETRY_MANUAL_MS = 730 * 86400000;
+// A manual hold is mirrored into the stage-4 state as the furthest date (its reader needs a finite number) + manual flag.
+export const MANUAL_HOLD_UNTIL = Date.UTC(9999, 11, 31);
+const BLOCK_STOP = /^(?:blocked_(?:http_(401|403|429)|captcha)|cooldown_active)$/;
+// Normal per-round ends of the page-limited Fresh engine (always status 'partial' by design; engine contract).
+export const FRESH_NORMAL_STOPS = new Set(['page_limit', 'no_next_link']);
+// Listing could not be verified: rows (if any) are still delivered through the DB gate, then the round stops.
+export const FRESH_FAILED_STOPS = new Set(['listing_http_error', 'unexpected_navigation', 'list_not_found', 'load_failed']);
+
+// Same parsing as the engine: absent -> null, delta-seconds or IMF-fixdate -> ms, anything else -> NaN (fail closed).
+export function retryAfterMs(value, now = Date.now()) {
+  if (value == null || String(value).trim() === '') return null;
+  const text = String(value).trim();
+  if (/^\d+$/.test(text)) { const ms = Number(text) * 1000; return Number.isSafeInteger(ms) ? ms : NaN; }
+  if (!/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text)) return NaN;
+  const date = Date.parse(text);
+  return Number.isFinite(date) ? Math.max(0, date - now) : NaN;
+}
+// At least 24 h; a longer Retry-After is honoured exactly. Unreadable or > 730 days -> MANUAL_HOLD_UNTIL (manual release).
+export function freshCooldownUntil(retryAfter, now = Date.now()) {
+  const ms = retryAfterMs(retryAfter, now);
+  if (Number.isNaN(ms) || ms > FRESH_RETRY_MANUAL_MS) return MANUAL_HOLD_UNTIL;
+  return now + Math.max(FRESH_BLOCK_MIN_MS, ms ?? 0);
+}
+const holdText = block => block.manual || block.until >= MANUAL_HOLD_UNTIL ? '수동 해제 전까지' : `${new Date(block.until).toISOString()}까지`;
+const untilOf = value => Number.isFinite(value) ? value : typeof value === 'string' ? Date.parse(value) : NaN;
+
+// Access restriction reported by a Fresh run (checkpoint stopReason/cooldown or the thrown error), or null.
+export function freshAccessBlock(data, failure, now = Date.now()) {
+  const stop = typeof data?.stopReason === 'string' ? data.stopReason.match(BLOCK_STOP) : null;
+  const errorStatus = [401, 403, 429].includes(failure?.status) ? failure.status : null;
+  const challenge = !!(failure?.challenge || failure?.captcha || failure?.code === 'RP_FRESH_BLOCKED');
+  const recordedManual = data?.cooldown?.manual === true || failure?.manual === true;
+  const recorded = recordedManual ? MANUAL_HOLD_UNTIL : untilOf(data?.cooldown?.until);
+  if (!stop && !errorStatus && !challenge && !(Number.isFinite(recorded) && recorded > now)) return null;
+  const status = errorStatus ?? (stop?.[1] ? Number(stop[1]) : null);
+  const retryAfter = failure?.retryAfter ?? data?.cooldown?.retryAfter ?? null;
+  const until = Math.max(freshCooldownUntil(retryAfter, now), Number.isFinite(recorded) ? recorded : 0);
+  const reason = stop ? stop[0] : status ? `blocked_http_${status}` : challenge ? 'blocked_captcha' : String(data?.cooldown?.reason || 'blocked').slice(0, 60);
+  return { status, retryAfter: retryAfter == null ? null : String(retryAfter).slice(0, 100), reason, until, manual: until >= MANUAL_HOLD_UNTIL };
+}
+
+// Extends (never shortens) the cooldown kept in the stage-4 state file, preserving its other fields.
+export function recordSharedCooldown(profile, { until, status = null, reason = 'blocked', manual = false }, now = Date.now()) {
+  const file = path.join(profile, EXPORT_FOLDER, 'state.json');
+  const value = readJson(file, {}) || {};
+  const hold = manual === true || !Number.isFinite(until) || until >= MANUAL_HOLD_UNTIL;
+  const target = hold ? MANUAL_HOLD_UNTIL : until;
+  const current = value.cooldown && Number.isFinite(value.cooldown.until) ? value.cooldown : null;
+  if (current && current.until >= target) return current;
+  value.version ??= 1;
+  value.cooldown = { until: target, reason: `rocketfresh_${reason}`.slice(0, 80), status, at: now, source: FRESH, ...(hold ? { manual: true } : {}) };
+  writeJson(file, value);
+  return value.cooldown;
+}
+
+// Operator-only release of a Fresh manual hold (never called automatically): clears the engine gate and the mirrored
+// shared hold that came from Fresh. A dated cooldown written by the stage-4 check itself is left untouched.
+export function clearFreshManualHold({ profile, engine, gateFile = path.join(profile, 'checkpoints', 'rocketfresh-gate.json') }) {
+  if (typeof engine?.clearCooldown !== 'function') throw new Error('로켓프레시 수동 해제 기능이 없습니다.');
+  engine.clearCooldown(gateFile);
+  const file = path.join(profile, EXPORT_FOLDER, 'state.json');
+  const value = readJson(file, null);
+  if (value?.cooldown?.source === FRESH && value.cooldown.manual === true) { value.cooldown = null; writeJson(file, value); }
+}
+
+// Active restriction from the stage-4 ledger, the Fresh engine gate or the last Fresh checkpoint; null when free.
+export function activeAccessCooldown({ profile, gateFile = null, engine = null, checkpointFile = null }, now = Date.now()) {
+  const found = [];
+  const shared = loadLedger(profile).cooldown;
+  if (shared && shared.until > now) found.push({ until: shared.until, reason: shared.reason || 'registered', origin: 'shared', manual: shared.manual === true || shared.until >= MANUAL_HOLD_UNTIL });
+  if (engine?.cooldownStatus && gateFile) {
+    try {
+      const gate = engine.cooldownStatus(gateFile, now);
+      const until = untilOf(gate?.until);
+      // active with until:null (manual hold) is never read as free.
+      if (gate?.active) found.push(gate.manual === true || !(Number.isFinite(until) && until > now)
+        ? { until: gate.manual === true ? MANUAL_HOLD_UNTIL : now + FRESH_BLOCK_MIN_MS, reason: gate.reason || 'fresh_gate', origin: 'gate', manual: gate.manual === true }
+        : { until, reason: gate.reason || 'fresh_gate', origin: 'gate', manual: false });
+    } catch { found.push({ until: now + FRESH_BLOCK_MIN_MS, reason: 'gate_unreadable', origin: 'gate', manual: false }); }
+  }
+  if (checkpointFile) {
+    // Dated checkpoint cooldowns only: a manual hold is authoritative in the gate (released by clearCooldown).
+    const until = untilOf(readJson(checkpointFile)?.cooldown?.until);
+    if (Number.isFinite(until) && until > now) found.push({ until, reason: 'fresh_checkpoint', origin: 'checkpoint', manual: false });
+  }
+  return found.sort((a, b) => b.until - a.until)[0] || null;
+}
 
 export class Collector extends EventEmitter {
   constructor(profile, outputDir, version = '') {
@@ -29,11 +122,12 @@ export class Collector extends EventEmitter {
       this.partnerKeys = JSON.parse(safeStorage.decryptString(fs.readFileSync(this.partnerKeyFile)));
     } catch { this.partnerKeys = null; }
     this.state = { phase: 'idle', count: 0, actions: 0, lastAction: '수집할 목록을 선택하고 시작해주세요.', logs: [], nextRunAt: null, lastResults: {}, currentSource: null, stageUpload: null, stageHistory: {} };
-    for (const source of SOURCES) {
+    for (const source of COLLECTABLE) {
       const saved = readJson(this.checkpoint(source));
       if (saved) this.state.lastResults[source] = this.summary(saved);
     }
     try { this.state.registered = registeredStatus(profile); } catch { this.state.registered = { cooldown: null, lastRun: null }; }
+    this.refreshFreshStatus();
     this.sync = new ServerSync({ profile, log: message => this.log(message),
       getServer: () => ({ serverUrl: this.config.serverUrl, token: this.token, agent: this.config.agent, enabled: this.config.uploadEnabled }) });
     this.sync.on('change', () => this.publish());
@@ -67,7 +161,25 @@ export class Collector extends EventEmitter {
     this.pollServer();
     return this.snapshot();
   }
-  snapshot() { return { ...this.state, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys) } }; }
+  snapshot() { return { ...this.state, appVersion: this.version, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys), freshSupported: this.sync.capabilities.includes(FRESH_KIND) } }; }
+  freshGateFile() { return path.join(this.profile, 'checkpoints', 'rocketfresh-gate.json'); }
+  // Bounded, secret-free status for the renderer: only the cooldown end and a short reason code.
+  refreshFreshStatus(engine = this.freshEngine) {
+    try {
+      const active = activeAccessCooldown({ profile: this.profile, gateFile: this.freshGateFile(), engine, checkpointFile: this.checkpoint(FRESH) });
+      this.state.fresh = { cooldown: active ? { until: active.manual ? null : new Date(active.until).toISOString(), manual: active.manual === true, reason: String(active.reason).slice(0, 60) } : null };
+    } catch { this.state.fresh = { cooldown: null }; }
+    return this.state.fresh.cooldown;
+  }
+  async loadFresh() {
+    // Lazy: the Fresh engine/browser are only loaded when stage 5 or a standalone Fresh run actually starts.
+    const engine = await import('./engine/rocketfresh.mjs');
+    const browser = await import('./fresh-browser.mjs');
+    if (typeof engine.initialize !== 'function' || typeof engine.step !== 'function' || typeof engine.close !== 'function' ||
+        typeof browser.createFreshContext !== 'function') throw new Error('로켓프레시 수집 모듈 형식이 올바르지 않습니다.');
+    this.freshEngine = engine;
+    return { engine, browser };
+  }
   publish() { this.emit('change', this.snapshot()); }
   log(message) {
     this.state.logs.push({ at: new Date().toISOString(), message });
@@ -130,9 +242,12 @@ export class Collector extends EventEmitter {
     if (this.running) throw new Error('이미 수집 중입니다.');
     const source = override || this.config.sourceKey;
     if (resume && (source === 'all' || !this.state.lastResults[source]?.resumable)) throw new Error('이어받을 부분 결과가 없습니다.');
+    // Stage 5 runs after stages 1-4 in the sequential round when enabled, or alone when Rocket Fresh is selected.
+    const fresh = source === FRESH || (source === 'all' && this.config.collectRocketFresh === true);
+    const lists = source === 'all' ? SOURCES : source === FRESH ? [] : [source];
     this.stopRequested = false;
     this.state.stageUpload = null; this.state.stageHistory = {};
-    if ((source === 'all' || (!resume && this.config.checkRegisteredPrices)) && this.config.uploadEnabled && !this.sync.configured()) {
+    if ((source === 'all' || (!resume && source !== FRESH && this.config.checkRegisteredPrices)) && this.config.uploadEnabled && !this.sync.configured()) {
       this.state.count = 0; this.state.actions = 0; this.state.startedAt = null; this.state.currentSource = null;
       this.blockStage(source === 'all' ? SOURCES[0] : source, '서버 주소와 업로드 토큰을 저장한 뒤 시작해주세요. PC에만 저장하려면 서버 자동 저장을 꺼주세요.');
       return this.snapshot();
@@ -142,7 +257,7 @@ export class Collector extends EventEmitter {
     this.state.lastAction = resume ? '저장된 결과 이어받는 중' : '목록 브라우저 여는 중';
     this.state.error = null;
     if (!override || this.config.repeat) this.state.nextRunAt = this.config.repeat ? Date.now() + this.config.intervalMinutes * 60000 : null;
-    this.running = this.cycle(source === 'all' ? SOURCES : [source], resume).finally(() => { this.running = null; this.publish(); });
+    this.running = this.cycle(lists, resume, { fresh }).finally(() => { this.running = null; this.publish(); });
     this.publish();
     return this.snapshot();
   }
@@ -167,6 +282,156 @@ export class Collector extends EventEmitter {
     this.state.lastAction = `${LABELS[market] || '기존 등록 상품'} 부분 결과 서버 저장 후 회차 중단`;
     this.log(`${this.state.lastAction} · ${message}`); return false;
   }
+  // Stage 5. Never opens Coupang while a shared access cooldown is active, and never sends to a server that did not
+  // advertise rocketfresh_v1 for this credential. Returns { status: done|cooldown|skipped|failed|stopped, count, partial }.
+  async freshStep(resume) {
+    const market = FRESH;
+    this.state.currentSource = FRESH; this.state.phase = 'running'; this.state.stageUpload = null;
+    this.state.count = 0; this.state.actions = 0; this.state.lastAction = `${LABELS[FRESH]} 수집 준비`;
+    this.publish();
+    let modules;
+    try { modules = await this.loadFresh(); }
+    catch (error) { this.blockStage(market, `로켓프레시 수집 모듈을 불러오지 못했습니다: ${error.message}`); return { status: 'failed', count: 0 }; }
+    const cooldown = this.refreshFreshStatus(modules.engine);
+    if (cooldown) {
+      this.state.lastAction = `${LABELS[FRESH]} 접근 제한 대기 · 접속하지 않음`;
+      const when = cooldown.manual ? '수동 해제 전까지' : `${cooldown.until}까지`;
+      this.setStage(market, 'blocked', `쿠팡 접근 제한 대기 중(${when}) · 로켓프레시에 접속하지 않았습니다. 이전 단계 결과는 그대로 보존합니다.`);
+      this.log(`${LABELS[FRESH]} 단계 건너뜀 · 접근 제한 대기 ${when}`);
+      return { status: 'cooldown', count: 0 };
+    }
+    if (this.config.uploadEnabled && this.sync.configured()) {
+      if (!this.sync.capabilities.includes(FRESH_KIND)) {
+        // Refresh the credential-bound capability once (joins a poll already in flight, bounded).
+        await this.pollServer();
+        for (let i = 0; i < 40 && this.polling && !this.stopRequested; i++) await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      if (!this.sync.capabilities.includes(FRESH_KIND)) {
+        this.state.lastAction = `${LABELS[FRESH]} 단계 건너뜀 · 서버 미지원`;
+        this.setStage(market, 'skipped', '서버가 로켓프레시 수신(rocketfresh_v1)을 알리지 않아 5단계를 열지 않았습니다. 1~4단계 결과는 그대로 보존합니다.');
+        this.log(`${LABELS[FRESH]} 단계 건너뜀 · 연결된 서버가 rocketfresh_v1 수신을 지원하지 않습니다.`);
+        return { status: 'skipped', count: 0 };
+      }
+    }
+    if (this.stopRequested) { await this.confirmStage(market, { files: [] }); return { status: 'stopped', count: 0 }; }
+    const outcome = await this.runFresh(resume, modules);
+    const count = Number.isSafeInteger(outcome?.count) ? outcome.count : 0;
+    this.refreshFreshStatus(modules.engine);
+    if (outcome?.cooldownActive) {
+      this.setStage(market, 'blocked', `쿠팡 접근 제한 대기 중 · 로켓프레시에 접속하지 않았습니다.`);
+      return { status: 'cooldown', count: 0 };
+    }
+    if (this.stopRequested) { await this.confirmStage(market, outcome); return { status: 'stopped', count }; }
+    if (outcome?.disposition === 'unsupported') {
+      this.setStage(market, 'skipped', `서버 수신 기능(rocketfresh_v1)이 확인되지 않아 ${count}개를 내 PC에만 저장했습니다.`);
+      if (outcome.errorAfterDelivery) { this.blockStage(market, outcome.errorAfterDelivery); return { status: 'failed', count }; }
+      return { status: 'skipped', count };
+    }
+    // A Fresh run with no rows is never a success, whatever the reason.
+    if (outcome?.disposition === 'empty' || (outcome?.disposition !== 'failed' && count < 1)) {
+      this.blockStage(market, outcome?.errorAfterDelivery || '로켓프레시 결과가 0개입니다. 성공으로 처리하지 않고 회차를 멈췄습니다.');
+      return { status: 'failed', count };
+    }
+    if (!await this.confirmStage(market, outcome)) return { status: this.stopRequested ? 'stopped' : 'failed', count };
+    if (outcome.errorAfterDelivery) { this.failAfterStage(market, outcome.errorAfterDelivery); return { status: 'failed', count }; }
+    return { status: 'done', count, partial: outcome.partial === true };
+  }
+  async runFresh(resume, { engine, browser }) {
+    const source = FRESH;
+    const checkpointFile = this.checkpoint(source);
+    const stopFile = path.join(path.dirname(checkpointFile), 'stop');
+    const gateFile = this.freshGateFile();
+    fs.mkdirSync(path.dirname(checkpointFile), { recursive: true });
+    fs.rmSync(stopFile, { force: true });
+    const runId = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_') + '-' + source;
+    let job, failure, context = null;
+    let outcome = { disposition: 'failed', files: [], count: 0, message: '로켓프레시 목록을 열지 못했습니다. 접근 상태와 인터넷 연결을 확인해주세요.' };
+    const blocker = powerSaveBlocker.start('prevent-app-suspension');
+    this.log(`${LABELS[source]} ${resume ? '이어 ' : ''}수집을 시작했습니다.`);
+    try {
+      context = browser.createFreshContext();
+      this.freshContext = context;
+      job = await engine.initialize({ context, config: { ...this.config, sourceUrl: engine.SOURCE_URL, maxRunMinutes: 180, closeTabOnFinish: true },
+        // The 2-page cursor always continues from the last Fresh checkpoint (also on repeat/new rounds); the engine alone
+        // validates the seed (source, URL, next link, age) and otherwise starts at page 1. No cursor is invented here.
+        helpers: browser.helpers, checkpointFile, runId, seedFile: resume || fs.existsSync(checkpointFile) ? checkpointFile : null, gateFile });
+      this.freshJob = job;
+      while (job.status === 'running') {
+        if (this.stopRequested) { fs.writeFileSync(stopFile, 'stop'); try { engine.requestStop?.(job); } catch {} }
+        const progress = await engine.step(job, 1);
+        this.state.count = Number.isSafeInteger(progress?.count) ? progress.count : this.state.count;
+        this.state.actions = Number.isSafeInteger(progress?.actions) ? progress.actions : this.state.actions;
+        if (typeof progress?.lastAction === 'string') this.state.lastAction = `${LABELS[source]} · ${progress.lastAction.slice(0, 160)}`;
+        this.publish();
+      }
+    } catch (error) {
+      failure = error;
+      if (error?.code !== 'RP_FRESH_COOLDOWN') { this.state.error = error.message; this.log(`${LABELS[source]} 수집 중단: ${error.message}`); }
+    } finally {
+      try {
+        if (job) {
+          await engine.close(job, !!failure || this.stopRequested);
+          const data = readJson(checkpointFile);
+          data.sourceKey = source;
+          if (failure) { data.errors ||= []; data.errors.push(failure.message); }
+          writeJson(checkpointFile, data);
+          const folder = saveExport(this.outputDir, source, data);
+          this.state.lastResults[source] = this.summary(data);
+          this.state.count = data.productCount || 0;
+          this.state.phase = this.stopRequested ? 'stopping' : 'running';
+          this.state.lastAction = `${LABELS[source]} ${(data.productCount || 0).toLocaleString()}개 ${data.stopReason && FRESH_NORMAL_STOPS.has(data.stopReason) ? '수집' : '부분 결과'} 저장`;
+          this.state.lastFolder = folder;
+          this.log(`${this.state.lastAction} · JSON / CSV 저장 완료`);
+          const products = Array.isArray(data.products) ? data.products.length : 0;
+          const count = products === data.productCount ? products : 0;
+          outcome = { disposition: count ? 'local' : 'empty', files: [], count, partial: !FRESH_NORMAL_STOPS.has(data.stopReason) };
+          const block = freshAccessBlock(data, failure);
+          if (block) {
+            this.recordFreshBlock(engine, gateFile, block);
+            outcome.accessBlocked = block; outcome.partial = true;
+            outcome.errorAfterDelivery = `쿠팡 접근 제한(${block.reason})으로 ${holdText(block)} 로켓프레시·등록 상품 점검 접근을 쉬니다.`;
+          } else if (failure) outcome.errorAfterDelivery = `${LABELS[source]} 수집 중단: ${failure.message}`;
+          else if (FRESH_FAILED_STOPS.has(data.stopReason)) outcome.errorAfterDelivery = `${LABELS[source]} 목록 확인 실패(${data.stopReason}) · 사이트 구조나 접근 상태를 확인해주세요.`;
+          const deliver = this.config.uploadEnabled === true && this.sync.configured();
+          if (count && deliver) {
+            if (this.sync.capabilities.includes(FRESH_KIND)) { outcome.files = [this.sync.enqueue(source, data)]; outcome.disposition = 'queued'; }
+            else outcome.disposition = 'unsupported';
+          }
+          if (outcome.errorAfterDelivery) this.sync.event('error', `${outcome.errorAfterDelivery} (${count}개 부분 저장)`);
+        } else if (failure?.code === 'RP_FRESH_COOLDOWN') {
+          outcome = { ...outcome, cooldownActive: true, message: '접근 제한 대기 중' };
+          this.state.phase = 'running';
+        } else {
+          const block = freshAccessBlock(null, failure);
+          if (block) {
+            this.recordFreshBlock(engine, gateFile, block);
+            outcome = { ...outcome, accessBlocked: block, errorAfterDelivery: `쿠팡 접근 제한(${block.reason})으로 ${holdText(block)} 로켓프레시·등록 상품 점검 접근을 쉬니다.` };
+            outcome.message = outcome.errorAfterDelivery;
+          }
+          this.state.phase = this.stopRequested ? 'partial' : 'error';
+          this.state.lastAction = '로켓프레시 목록을 열지 못했습니다. 접근 상태와 인터넷 연결을 확인해주세요.';
+          if (!this.stopRequested) this.sync.event('error', `${LABELS[source]} 목록을 열지 못했습니다: ${failure?.message || '알 수 없는 오류'}`);
+        }
+      } catch (error) {
+        outcome = { ...outcome, disposition: 'failed', message: `결과 저장 또는 전송 준비 실패: ${error.message}` };
+        this.state.phase = 'error'; this.state.error = error.message;
+        this.log(`결과 저장 확인 필요: ${error.message}`);
+        this.sync.event('error', `${LABELS[source]} 결과 저장 실패: ${error.message}`);
+      }
+      try { await context?.close(); } catch {}
+      this.freshContext = null; this.freshJob = null;
+      if (powerSaveBlocker.isStarted(blocker)) powerSaveBlocker.stop(blocker);
+      fs.rmSync(stopFile, { force: true });
+      this.publish();
+    }
+    return outcome;
+  }
+  recordFreshBlock(engine, gateFile, block) {
+    try { recordSharedCooldown(this.profile, block); } catch (error) { this.log(`접근 제한 기록 실패: ${error.message}`); }
+    try { engine?.recordBlock?.(gateFile, { status: block.status, retryAfter: block.retryAfter, reason: block.reason }); } catch {}
+    this.log(`${LABELS[FRESH]} 접근 제한 감지(${block.reason}) · ${holdText(block)} 쿠팡 접근을 쉬는 중`);
+    try { this.state.registered = registeredStatus(this.profile); } catch {}
+  }
   async confirmStage(market, outcome) {
     const files = outcome?.files || [];
     const stopped = () => {
@@ -187,7 +452,7 @@ export class Collector extends EventEmitter {
         shouldStop: () => !!this.stopRequested,
         onWaiting: ({ pending = files.length, nextAttemptAt, reason } = {}) => {
           const when = nextAttemptAt ? ` · ${new Date(nextAttemptAt).toLocaleTimeString('ko-KR', { hour12: false })} 재확인` : '';
-          const why = reason === 'capability' ? '가격 전용 서버 연결 확인 대기' : this.sync.lastUploadError ? '연결 또는 응답 오류 · 재시도 대기' : reason === 'db-pending' ? '서버 접수됨 · DB 저장 확인 대기' : 'DB 저장 확인 대기';
+          const why = reason === 'capability' ? (market === FRESH ? '로켓프레시 수신 서버 확인 대기' : '가격 전용 서버 연결 확인 대기') : this.sync.lastUploadError ? '연결 또는 응답 오류 · 재시도 대기' : reason === 'db-pending' ? '서버 접수됨 · DB 저장 확인 대기' : 'DB 저장 확인 대기';
           this.setStage(market, 'waiting', `${why} ${pending}건${when}`);
         },
       });
@@ -202,8 +467,8 @@ export class Collector extends EventEmitter {
     this.setStage(market, 'confirmed', `해당 단계 ${files.length}개 파일 DB 처리 확인${reviewed}${saved}`);
     return true;
   }
-  async cycle(sources, resume) {
-    const results = []; let total = 0, partial = false, market = sources[0];
+  async cycle(sources, resume, { fresh = false } = {}) {
+    const results = []; let total = 0, partial = false, market = sources[0] ?? FRESH;
     try {
       for (const source of sources) {
         if (this.stopRequested) return;
@@ -218,14 +483,23 @@ export class Collector extends EventEmitter {
         if (outcome?.errorAfterDelivery) { this.state.count = total; this.failAfterStage(source, outcome.errorAfterDelivery); return; }
       }
       let registered = null;
-      if (!resume && this.config.checkRegisteredPrices === true && !this.stopRequested) {
+      if (sources.length && !resume && this.config.checkRegisteredPrices === true && !this.stopRequested) {
         market = 'registered'; registered = await this.registeredStep('auto');
         if (this.stopRequested || this.state.stageUpload?.status === 'blocked' || this.state.stageUpload?.status === 'stopped' || this.state.phase === 'error') { this.state.count = total; return; }
         partial ||= !!(registered?.blocked || registered?.errors || registered?.cancelled);
       }
+      let freshResult = null;
+      if (fresh && !this.stopRequested) {
+        market = FRESH; freshResult = await this.freshStep(resume);
+        const count = Number.isSafeInteger(freshResult?.count) ? freshResult.count : 0;
+        if (this.stopRequested || !freshResult || ['failed', 'stopped'].includes(freshResult.status) || this.state.phase === 'error') { this.state.count = total + count; return; }
+        if (freshResult.status === 'done') { total += count; partial ||= freshResult.partial === true; results.push(`${LABELS[FRESH]} ${count}개`); }
+        else { partial = true; results.push(`${LABELS[FRESH]} ${freshResult.status === 'skipped' ? '건너뜀(서버 미지원)' : '접근 제한 대기'}`); }
+      }
       if (this.stopRequested) return;
       this.state.count = total; this.state.phase = partial ? 'partial' : 'complete';
-      this.state.lastAction = `이번 회차 ${partial ? '부분 완료' : '완료'} · 목록 ${total.toLocaleString()}개` + (registered ? ` · 기존 상품 점검 ${registered.checked}개` : '');
+      this.state.lastAction = `이번 회차 ${partial ? '부분 완료' : '완료'} · 목록 ${total.toLocaleString()}개` + (registered ? ` · 기존 상품 점검 ${registered.checked}개` : '') +
+        (freshResult ? ` · ${LABELS[FRESH]} ${freshResult.status === 'done' ? `${freshResult.count}개` : freshResult.status === 'skipped' ? '건너뜀(서버 미지원)' : '접근 제한 대기'}` : '');
       this.log(`${this.state.lastAction} (${results.join(' · ')})`);
     } catch (error) { this.state.count = total; this.blockStage(market, error.message); }
     finally { this.state.currentSource = null; this.publish(); }
@@ -373,6 +647,7 @@ export class Collector extends EventEmitter {
     this.state.nextRunAt = null;
     if (this.running) {
       this.stopRequested = true;
+      try { if (this.freshJob) this.freshEngine?.requestStop?.(this.freshJob); } catch {}
       this.state.phase = 'stopping';
       this.state.lastAction = '현재 동작이 끝나면 결과를 저장합니다.';
       this.publish();
@@ -408,7 +683,7 @@ export class Collector extends EventEmitter {
         let result;
         try {
           if (command.command === 'run_now') {
-            const source = [...SOURCES, 'all'].includes(command.source) ? command.source : 'all';
+            const source = [...COLLECTABLE, 'all'].includes(command.source) ? command.source : 'all';
             if (this.running) result = '이미 수집 중이라 건너뜀';
             else { this.log(`서버 요청으로 ${LABELS[source]} 수집을 시작합니다.`); this.start(false, source); result = 'started'; }
           } else if (command.command === 'stop') {
@@ -421,7 +696,7 @@ export class Collector extends EventEmitter {
       }
     } finally { this.polling = false; }
   }
-  showBrowser() { this.page?.show(); }
+  showBrowser() { (this.freshContext?.page?.() || this.page)?.show?.(); }
   async shutdown() {
     clearInterval(this.timer); clearInterval(this.pollTimer); clearTimeout(this.firstPoll);
     this.stop(); if (this.running) await this.running;

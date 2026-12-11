@@ -10,7 +10,7 @@
 <body>
   <main>
     <header>
-      <div class="brand"><span class="brand-icon">R</span><div><h1>리턴픽 <em>Collector</em></h1><p>반품마켓 · 골드박스 · 판매자특가 목록 수집</p></div></div>
+      <div class="brand"><span class="brand-icon">R</span><div><div class="brand-heading"><h1>리턴픽 <em>Collector</em></h1><span class="version-badge" id="app-version" title="현재 실행 중인 PC 수집기 버전">버전 확인 중</span></div><p>반품마켓 · 골드박스 · 판매자특가 · 로켓프레시 목록 수집</p></div></div>
       <span class="private-label"><span></span> <b id="save-target">내 PC에 저장</b></span>
     </header>
     <section class="panel setup">
@@ -19,12 +19,14 @@
         <button data-source="returns" class="source selected" aria-pressed="true"><span class="source-symbol">↩</span><span><strong>반품마켓</strong><small>상품 · 가격 · 할인율 · 등급 · 표시 개수</small></span><span class="check">✓</span></button>
         <button data-source="goldbox" class="source" aria-pressed="false"><span class="source-symbol gold">◇</span><span><strong>골드박스</strong><small>판매율 · 남은 시간 · 후기 · 별점 · 배송</small></span><span class="check">✓</span></button>
         <button data-source="specials" class="source" aria-pressed="false"><span class="source-symbol">%</span><span><strong>판매자특가</strong><small>전체 탭 · 가격 · 남은 시간 · 후기 · 배송</small></span><span class="check">✓</span></button>
+        <button data-source="rocketfresh" class="source" aria-pressed="false"><span class="source-symbol fresh">❦</span><span><strong>로켓프레시</strong><small>카테고리 목록 · 일반가 · 회차당 최대 2페이지</small></span><span class="check">✓</span></button>
       </div>
       <div class="options">
         <label class="repeat-option"><input id="all" type="checkbox"><span>3개 모두 순서대로</span></label>
         <label class="repeat-option"><input id="repeat" type="checkbox"><span>자동 반복 수집</span></label>
         <select id="interval" aria-label="반복 주기"><option value="30">30분마다</option><option value="60" selected>1시간마다</option><option value="120">2시간마다</option><option value="180">3시간마다</option></select>
         <label class="repeat-option"><input id="check-registered-prices" type="checkbox"><span>수집 후 기존 등록 상품 가격 점검 (4단계)</span></label>
+        <label class="repeat-option"><input id="collect-rocketfresh" type="checkbox"><span>3개 모두 뒤 로켓프레시 수집 (5단계)</span></label>
         <label class="speed">스크롤 간격 <select id="pause" aria-label="스크롤 간격"><option value="3000">3초</option><option value="5000">5초</option><option value="10000">10초</option></select></label>
       </div>
       <div class="options autorun-row">
@@ -46,6 +48,7 @@
           <li data-stage="goldbox"><b>2 골드박스</b><small>조회 → 서버 저장</small><em></em></li>
           <li data-stage="specials"><b>3 판매자특가</b><small>조회 → 서버 저장</small><em></em></li>
           <li data-stage="registered"><b>4 기존 등록 상품</b><small>가격 점검 → 전용 서버 저장</small><em></em></li>
+          <li data-stage="rocketfresh"><b>5 로켓프레시</b><small>조회 → 수신 확인 서버 저장</small><em></em></li>
         </ol>
         <p id="stage-caption" class="stage-caption" hidden></p>
         <p id="stage-upload" class="stage-upload" hidden></p>
@@ -53,6 +56,7 @@
       <div class="run-actions"><button id="start" class="primary">수집 시작</button><button id="resume" class="secondary" disabled>이어서 수집</button><button id="check-registered" class="secondary" title="등록된 원본 링크의 최신 가격을 최대 8개씩 확인합니다. 서버 연결 없이도 점검·내 PC 저장이 가능하고, 가격 점검을 지원하는 서버에만 업로드합니다">등록 링크 가격 점검</button><button id="stop" class="stop" disabled>중지하고 저장</button><span id="saved">기록 없음</span></div>
       <p id="server-required" class="error" hidden>서버 설정 필요: 업로드 토큰을 저장하거나, 내 PC에만 순회하려면 서버 자동 저장을 끄세요. 설정 전에는 3개 모두·4단계 회차가 시작되지 않습니다.</p>
       <p id="registered-summary" class="schedule-note" hidden></p>
+      <p id="fresh-note" class="schedule-note" hidden></p>
       <p id="error" class="error" hidden></p>
     </section>
     <section class="panel files">
@@ -81,7 +85,7 @@
       </details>
     </section>
     <section class="panel log-panel"><div class="section-title"><h2>수집 기록</h2><span>수집 중에도 결과를 차례로 보관합니다</span></div><div id="logs" role="log"><p class="empty">수집을 시작하면 진행 기록이 표시됩니다.</p></div></section>
-    <footer><span>천천히 스크롤 · 중복 제거 · 중간 결과 이어받기</span><span>ReturnPick Collector 1.4.3</span></footer>
+    <footer><span>천천히 스크롤 · 중복 제거 · 중간 결과 이어받기</span><span id="footer-version">ReturnPick Collector</span></footer>
   </main>
   <div id="toast" role="alert" hidden></div>
   <script src="app.js"></script>

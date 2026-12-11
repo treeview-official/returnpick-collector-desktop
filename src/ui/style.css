@@ -36,3 +36,15 @@
 #server-required{margin:0 0 13px}
 @media(max-width:940px){.schedule-note{display:block;margin-left:0}.autorun-row,.options{row-gap:8px}}
 @media(max-width:940px){.schedule-note{display:block;margin-left:0}.options{row-gap:8px}}
+
+/* 1.5.0: four sources and a fifth (Rocket Fresh) stage */
+.sources{grid-template-columns:repeat(4,minmax(0,1fr))}
+.source-symbol.fresh{background:#e8f8f0;color:#198967}
+.options{flex-wrap:wrap;row-gap:8px}
+.stage-flow ol{grid-template-columns:repeat(5,minmax(0,1fr))}
+.stage-flow li[data-state=skipped] em{color:#a96515}
+.stage-upload[data-status=skipped]{border-color:#a96515;background:#fff3e4}
+@media(max-width:940px){.sources{grid-template-columns:repeat(2,minmax(0,1fr))}.stage-flow ol{grid-template-columns:repeat(3,minmax(0,1fr))}}
+
+.brand-heading{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px}
+.version-badge{display:inline-block;white-space:nowrap;border:1px solid #cbdaf5;border-radius:6px;background:#eef4ff;color:#274d85;padding:3px 8px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.35}
