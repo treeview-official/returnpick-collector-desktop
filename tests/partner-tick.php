@@ -1,6 +1,7 @@
 <?php
 require dirname(__DIR__) . '/server/collector/partner-tick.php';
 require_once dirname(__DIR__) . '/server/collector/db-links.php';
+require_once dirname(__DIR__) . '/server/collector/preflight.php';
 function expect_value($wanted, $actual) {
     if ($wanted !== $actual) throw new RuntimeException('Unexpected result: ' . json_encode($actual));
 }
@@ -100,11 +101,30 @@ try {
     try {rp_db_links($config,'reserve',$oldRevision,$later+6);throw new RuntimeException('stale revision accepted');}
     catch(RpPartnerFailure $e) {expect_value('changed',$e->getMessage());}
     $mixed=rp_db_links($config,'download',array(),$later+7)['rows'];
+    // Existing calls survive the change of limit. Collection and DB work share one window.
+    $file=$config['partner_links_file'];
+    $rateFile=$file.'.rate.json';
+    $t=$later+8;
+    $callsInWindow=array_merge(array($t-3590),array_fill(0,59,$t-100));
+    rp_partner_atomic_json($rateFile,array('version'=>1,'calls'=>$callsInWindow,'pausedUntil'=>0));
+    for ($i=61;$i<=99;$i++) expect_value(0,rp_preflight($file,'reserve',array(),$t)['wait']);
     $group=rp_db_links($config,'reserveGroup',array('rows'=>array($mixed[0],$mixed[1],$mixed[2])),$later+8);
     expect_value('already_ready',$group['skip'][$mixed[0]['id']]);
     expect_value('already_ready',$group['skip'][$mixed[2]['id']]);
     expect_value(1,count($group['tickets']));
     expect_value(48,strlen($group['tickets'][$mixed[1]['id']]));
+    expect_value(100,count(rp_partner_json($rateFile)['calls']));
+    $again=$mixed[1]+array('ticket'=>$group['tickets'][$mixed[1]['id']]);
+    expect_value(10,rp_db_links($config,'reserveGroup',array('rows'=>array($again)),$t)['wait']);
+    expect_value(9,rp_preflight($file,'reserve',array(),$t+1)['wait']);
+    $rate=rp_partner_rate($rateFile,$t+1);
+    try {rp_partner_reserve($rate,$t+1);throw new RuntimeException('101st request allowed');}
+    catch (RpPartnerFailure $e) {expect_value('hourly_budget_exhausted',$e->getMessage());}
+    expect_value(0,rp_preflight($file,'reserve',array(),$t+10)['wait']);
+    expect_value(100,count(rp_partner_json($rateFile)['calls']));
+    rp_preflight($file,'pause',array('seconds'=>4000),$t+11);
+    expect_value(3999,rp_preflight($file,'reserve',array(),$t+12)['wait']);
+    expect_value(3999,rp_db_links($config,'reserveGroup',array('rows'=>array($again)),$t+12)['wait']);
     echo "Partner queue and DB link updates: passed\n";
 } finally {
     foreach (glob($dir . '/*') as $file) unlink($file);

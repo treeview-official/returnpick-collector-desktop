@@ -130,6 +130,9 @@ function rp_partner_candidates($catalogue, $cache, $id, $retryReview = false) {
     return $result;
 }
 
+// Coupang Partners guide, p. 33: APIs other than Search and Report.
+const RP_PARTNER_DEEPLINK_HOURLY_LIMIT = 100;
+
 // Caller holds the existing partner cache lock for all rate-ledger updates.
 function rp_partner_rate($file, $now) {
     $rate = rp_partner_json($file, true) ?? array('version'=>1,'calls'=>array(),'pausedUntil'=>0);
@@ -138,9 +141,16 @@ function rp_partner_rate($file, $now) {
     $rate['calls'] = array_values(array_filter($rate['calls'], function($stamp) use ($now) { return $stamp > $now-3600; }));
     return $rate;
 }
+function rp_partner_wait_seconds($rate, $now) {
+    $until = $rate['pausedUntil'];
+    if (count($rate['calls']) >= RP_PARTNER_DEEPLINK_HOURLY_LIMIT) {
+        $until = max($until, min($rate['calls']) + 3600);
+    }
+    return max(0, $until - $now);
+}
 function rp_partner_reserve(&$rate, $now) {
     if ($rate['pausedUntil'] > $now) throw new RpPartnerFailure('api_cooldown');
-    if (count($rate['calls']) >= 60) throw new RpPartnerFailure('hourly_budget_exhausted');
+    if (rp_partner_wait_seconds($rate, $now)) throw new RpPartnerFailure('hourly_budget_exhausted');
     $rate['calls'][] = $now;
 }
 
@@ -278,7 +288,7 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
         if (!$access || !$secret || preg_match('/[\r\n]/', $access . $secret)) throw new RpPartnerFailure('missing_credentials');
         $batchSize = $options['batchSize'] ?? 1;
         $maxCalls = $options['maxCalls'] ?? 1;
-        if ($batchSize < 1 || $batchSize > 10 || $maxCalls < 1 || $maxCalls > 60) throw new RpPartnerFailure('invalid_options');
+        if ($batchSize < 1 || $batchSize > 10 || $maxCalls < 1 || $maxCalls > RP_PARTNER_DEEPLINK_HOURLY_LIMIT) throw new RpPartnerFailure('invalid_options');
         $rateFile = $file . '.rate.json';
         if ($delivery === null && !empty($options['automatic'])) {
             $manual = rp_partner_rate($rateFile, $clock())['manual'] ?? array();

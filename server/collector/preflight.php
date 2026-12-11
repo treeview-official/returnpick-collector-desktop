@@ -42,8 +42,8 @@ function rp_preflight($file,$action,$input,$now) {
             if ($action==='pause') {
                 $rate['pausedUntil']=max($rate['pausedUntil'],$now+max(1,min(86400,(int)($input['seconds'] ?? 3600))));
             } else {
-                if ($rate['pausedUntil']>$now || count($rate['calls'])>=60)
-                    return array('ok'=>true,'wait'=>max($rate['pausedUntil'],count($rate['calls'])>=60 ? min($rate['calls'])+3600 : 0)-$now);
+                $wait=rp_partner_wait_seconds($rate,$now);
+                if ($wait>0) return array('ok'=>true,'wait'=>$wait);
                 rp_partner_reserve($rate,$now);
             }
             rp_partner_atomic_json($name,$rate);
