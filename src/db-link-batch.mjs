@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { readJson,writeJson } from './storage.mjs';
 import { issueOnPc } from './partner-worker.mjs';
+import { readLegacyLinks,matchLegacy,hasUsedContext } from './legacy-links.mjs';
 
 const reasons = {changed:'운영 데이터 변경 · 다시 내려받기',option_busy:'다른 작업에서 처리 중',option_unverified:'상품·옵션 검증 보류',
   protected:'수동 검증 링크',sync_busy:'서버 작업 중 · 잠시 후 재시도',worker_blocked:'발급 서버 확인 필요',
@@ -11,12 +12,25 @@ export class DbLinkBatch {
     this.workFile=path.join(profile,'db-links-work.json');
     this.data=readJson(this.snapshotFile,{at:null,rows:[]});
     this.work=readJson(this.workFile,{});
+    this.legacyFile=path.join(profile,'db-links-legacy.json');
+    this.legacy=readJson(this.legacyFile,[]);
+    this.localMode=this.legacy.length>0;
+  }
+  importLegacy(file) {
+    if(this.busy) throw Error('현재 DB 작업을 마친 뒤 다시 시도해주세요.');
+    const links=readLegacyLinks(file);
+    writeJson(this.legacyFile,links);
+    this.legacy=links;
+    this.localMode=true;
+    return this.view();
   }
   view() {
-    return {at:this.data.at,rows:this.data.rows.map(row=>{
+    const rows=this.data.rows.map(row=>{
       const work=this.work[row.id];
       return {...row, stage:work?.stage, note:work?.note, converted:work?.result?.shortenUrl};
-    })};
+    });
+    return {at:this.data.at,legacyCount:this.legacy.length,localMode:this.localMode,
+      rows:this.localMode?matchLegacy(rows,this.legacy):rows};
   }
   save(id,work) {
     this.work[id]=work;
@@ -26,6 +40,10 @@ export class DbLinkBatch {
     if(action==='view') return this.view();
     if(action==='stop') { this.stopping=true; return; }
     if(this.busy) throw Error('현재 작업을 마친 뒤 다시 시도해주세요.');
+    if(action==='local'||action==='all') {
+      this.localMode=action==='local' && this.legacy.length>0;
+      return this.view();
+    }
     this.busy=true; this.stopping=false;
     try {
       if(action==='download') {
@@ -43,7 +61,7 @@ export class DbLinkBatch {
       }
       if(!Array.isArray(ids)||!['convert','upload'].includes(action)) throw Error('작업을 다시 선택해주세요.');
       const selected=new Set(ids);
-      for(const row of this.data.rows) {
+      for(const row of this.view().rows) {
         if(this.stopping) break;
         if(!selected.has(row.id)||row.protected) continue;
         const work=this.work[row.id];
@@ -64,6 +82,9 @@ export class DbLinkBatch {
             const result=response.body.data?.[0];
             if(!result?.shortenUrl||!result.landingUrl||result.originalUrl!==row.source) {
               this.save(row.id,{stage:'error',note:'쿠팡 응답의 원본·발급 주소 확인 필요'}); continue;
+            }
+            if(!hasUsedContext(row.source,result.landingUrl)) {
+              this.save(row.id,{stage:'error',note:'반품 상세 조건 누락 · 업로드 보류'}); continue;
             }
             this.save(row.id,{stage:'staged',revision:row.revision,ticket,result,note:'변환 완료 · 업로드 대기'});
           }

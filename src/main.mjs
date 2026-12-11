@@ -71,6 +71,12 @@ else {
   handle('settings', value => collector.settings(value));
   handle('partnerKeys', keys => collector.setPartnerKeys(keys));
   handle('dbLinks',(action,ids)=>collector.dbLinkAction(action,ids));
+  handle('openLegacy',async()=>{
+    const result=await dialog.showOpenDialog(window,{title:'예전 프로그램의 링크 DB 선택',properties:['openFile'],
+      filters:[{name:'SQLite 데이터베이스',extensions:['sqlite','sqlite3','db']}]});
+    if(result.canceled) return collector.dbLinks.view();
+    return collector.dbLinks.importLegacy(result.filePaths[0]);
+  });
   handle('start', resume => collector.start(resume === true));
   handle('stop', () => collector.stop());
   // Manual only, fixed action: the renderer cannot pass URLs or any argument.
@@ -102,9 +108,10 @@ else {
     await collector.shutdown();
     app.quit();
   });
-  await window.loadFile(uiPath);
+  const openDbLinks = process.argv.includes('--db-links');
+  await window.loadFile(uiPath,openDbLinks ? {hash:'db-links'} : {});
   app.on('window-all-closed', () => app.quit());
-  if (!testMode && collector.config.autoRun) {
+  if (!testMode && !openDbLinks && collector.config.autoRun) {
     if (process.argv.includes('--autorun')) window.minimize();
     // Give Windows networking a moment after login, then begin (repeat schedule follows the 자동 반복 option).
     setTimeout(() => {

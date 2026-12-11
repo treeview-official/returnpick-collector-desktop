@@ -18,6 +18,7 @@ function renderServer(server, config) {
   } else if (config.serverUrl && !server.tokenSet) text = '업로드 토큰을 입력해주세요';
   status.textContent = text; status.className = tone; status.title = text;
   const links = server.partnerLinks;
+  $('db-keys-notice').hidden=server.partnerKeysSet;
   const states = {idle:'대기 항목 없음',pending:'발급 대기',awaiting_pc:'PC 발급·결과 반영 대기',pc_offline:'발급 PC 연결 대기',cooldown:'호출 제한 대기',blocked:'API 응답 확인 필요',unavailable:'작업 확인 필요',offline:'작업 응답 없음'};
   $('partner-setup').textContent = server.partnerKeysSet ? 'PC 딥링크 발급 설정 · 키 등록됨' : 'PC 딥링크 발급 설정 · 키 등록 필요';
   const partner = $('partner-status');

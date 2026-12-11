@@ -77,7 +77,13 @@
     </div>
     <section id="db-screen" class="panel" hidden>
       <div class="section-title"><h2>기존 DB 링크</h2><span id="db-date"></span></div>
-      <p>운영 상품을 내려받아 이 PC에서 파트너스 링크로 변환하세요. 업로드한 항목부터 사이트에 반영됩니다.</p>
+      <p>로컬 DB와 운영 목록의 원본 주소가 같은 옵션을 PC에서 변환합니다. 업로드한 결과부터 사이트에 반영됩니다.</p>
+      <p id="db-keys-notice" hidden>변환하려면 상품 수집 탭의 서버 자동 저장에서 PC 딥링크 발급 키를 등록해주세요.</p>
+      <div class="db-tools">
+        <button id="db-open" class="secondary small">예전 로컬 DB 열기</button>
+        <select id="db-scope" aria-label="대상 목록"><option value="local" id="db-local-option">로컬 DB와 대조</option><option value="all">운영 상품 전체</option></select>
+        <span id="db-match"></span>
+      </div>
       <div class="db-tools">
         <button class="secondary" id="db-download">1. 운영 DB 내려받기</button>
         <button class="secondary" id="db-convert" disabled>2. 선택 링크 변환</button>
