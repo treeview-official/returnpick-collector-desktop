@@ -1,0 +1,7 @@
+--- a/app.js
++++ b/app.js
+@@ -1560,3 +1560,3 @@
+     if(isFresh(product)&&url&&(url===freshTools.original(product)||(product._freshPublished===true&&(rfCanonicalRoute||product._freshRouteVerified===true)&&freshTools.routeId(product,allById,rfCanonicalRoute)===product.id)))return '<div class="detail-cta"><div class="cta-row">'+share+'<a class="primary-button detail-link" href="'+escape(url)+'" target="_blank" rel="nofollow noopener noreferrer">쿠팡에서 지금 가격 보기 '+icon('arrow')+'</a></div></div>';
+-    return url ? `<div class="detail-cta"><div class="cta-row">${share}<a class="primary-button detail-link" href="${escape(url)}" target="_blank" rel="sponsored nofollow noopener noreferrer">쿠팡에서 지금 가격 보기 ${icon('arrow')}</a></div><p class="affiliate-notice">쿠팡 파트너스 활동으로 일정액의 수수료를 받을 수 있어요.</p></div>` : `<div class="detail-cta"><div class="cta-row">${share}</div></div>`;
++    return url ? `<div class="detail-cta"><div class="cta-row">${share}<a class="primary-button detail-link" href="${escape(url)}" target="_blank" rel="sponsored nofollow noopener noreferrer">${isDeal(product)?"쿠팡에서 지금 가격 보기":"쿠팡에서 반품 옵션 보기"} ${icon('arrow')}</a></div><p class="affiliate-notice">쿠팡 파트너스 활동으로 일정액의 수수료를 받을 수 있어요.</p></div>` : `<div class="detail-cta"><div class="cta-row">${share}</div></div>`;
+   }

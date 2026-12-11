@@ -9,7 +9,7 @@ function rp_db_revision($source,$record) {
 
 // Resolve the same effective link used by go.php, including Rocket Fresh aliases.
 function rp_db_current($cache,$id,$product) {
-    $url=rp_ready_url($cache,$id,$product['sourceUrl']);
+    $url=rp_ready_url($cache,$id,$product['sourceUrl'],$product['offerCheck']??null);
     return $url ?? (isset($product['alias']) ? rp_ready_url($cache,$product['alias'],$product['sourceUrl']) : null);
 }
 // Space DB calls across upcoming releases in the rolling window. Other collection
@@ -49,6 +49,7 @@ function rp_db_group($file,$catalogue,$cache,$input,$now) {
         $record=$cache['links'][$id] ?? null;
         if (!$source || ($row['revision'] ?? '')!==rp_db_revision($source,$record)) { $skip[$id]='changed'; continue; }
         if (rp_db_current($cache,$id,$p)) { $skip[$id]='already_ready'; continue; }
+        if (rp_option_candidate($cache,$id,rp_offer_record($cache,$id,$source))) { $skip[$id]='offer_wait'; continue; }
         $hash=hash('sha256',$source);
         if (($record['sourceHash'] ?? '')===$hash && ($record['validation']['method'] ?? '')==='manual_browser') { $skip[$id]='protected'; continue; }
         if (!rp_partner_option_matches($id,$source)) { $skip[$id]='option_unverified'; continue; }
@@ -100,7 +101,10 @@ function rp_db_links($config,$action,$input,$now) {
                 $same = ($record['sourceHash'] ?? '') === hash('sha256',$source);
                 $target=rp_db_current($cache,$id,$product);
                 $state=$target?'ready':($same && ($record['status'] ?? '')==='needs_review'?'needs_review':'pending');
+                $candidate=rp_option_candidate($cache,$id,rp_offer_record($cache,$id,$source)) && rp_option_source($id,$source);
+                if ($candidate && !$target) $state='offer_wait';
                 $rows[] = array('id'=>(string)$id,'title'=>$product['title'],'source'=>$source,'market'=>$product['source'],
+                    'offerCheck'=>$product['offerCheck']??null,'optionLink'=>$candidate && $target!==null,
                     'status'=>$state,'protected'=>$same && ($record['validation']['method'] ?? '') === 'manual_browser',
                     'partner'=>$target,'revision'=>rp_db_revision($source,$record));
             }
@@ -123,6 +127,7 @@ function rp_db_links($config,$action,$input,$now) {
         if (!rp_partner_pilot_valid($cache,$catalogue) || !rp_partner_option_matches($id,$source)) throw new RpPartnerFailure('option_unverified');
         $entry = $rate['manual'][$hash] ?? null;
         if ($action === 'reserve') {
+            if (rp_option_candidate($cache,$id,rp_offer_record($cache,$id,$source))) throw new RpPartnerFailure('offer_wait');
             $state = rp_partner_json($dir.'/desktop-partner-state.json',true);
             if (($state['state'] ?? '') === 'blocked') throw new RpPartnerFailure('worker_blocked');
             $job = rp_partner_json($dir.'/pc-partner-job.json',true);
@@ -146,12 +151,16 @@ function rp_db_links($config,$action,$input,$now) {
         if ($action !== 'upload') throw new RpPartnerFailure('invalid_action');
         $row = $input['result'] ?? null;
         if (!is_array($row) || rp_clean_coupang_url($row['originalUrl'] ?? null) !== $source ||
-            !rp_valid_partner_short_url($row['shortenUrl'] ?? null) ||
-            rp_partner_landing_check($source,$row['landingUrl'] ?? null) !== 'identifiers_match') throw new RpPartnerFailure('option_unverified');
+            !rp_valid_partner_short_url($row['shortenUrl'] ?? null)) throw new RpPartnerFailure('option_unverified');
+        $option=rp_option_record($cache,$id,$source,$row,$now);
+        if ($option && ($catalogue['products'][$id]['offerCheck']??null)!=='verified') throw new RpPartnerFailure('offer_wait');
+        if (!$option && rp_partner_landing_check($source,$row['landingUrl']??null)!=='identifiers_match')
+            throw new RpPartnerFailure('option_unverified');
         $cache['updatedAt'] = gmdate('c',$now);
-        $update = array('sourceHash'=>$hash,'shortenUrl'=>$row['shortenUrl'],'landingUrl'=>$row['landingUrl'],
+        $update = $option ?? array('sourceHash'=>$hash,'shortenUrl'=>$row['shortenUrl'],'landingUrl'=>$row['landingUrl'],
             'status'=>'ready','reason'=>'identifiers_match','validation'=>array('method'=>'landing_identifiers','identifiersPreserved'=>true),
-            'updatedAt'=>$cache['updatedAt'],'batchReceipt'=>$ticket);
+            'updatedAt'=>$cache['updatedAt']);
+        $update['batchReceipt']=$ticket;
         if (($record['status'] ?? '')==='ready' && ($record['sourceHash'] ?? '')!==$hash)
             $cache['preissued'][$id][$hash]=$update;
         else $cache['links'][$id]=$update;

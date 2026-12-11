@@ -1,6 +1,6 @@
 (() => {
   const el=id=>document.getElementById(id);
-  const labels={ready:'사용 중',pending:'미발급',needs_review:'검증 보류',removed:'목록에서 제외됨'};
+  const labels={ready:'사용 중',pending:'미발급',needs_review:'검증 보류',offer_wait:'정보 갱신 대기',removed:'목록에서 제외됨'};
   let data={rows:[]},page=0,busy=false,notice='';
   const selected=new Set();
   const size=30;
@@ -20,7 +20,7 @@
   }
   function filtered() {
     const query=el('db-search').value.trim().toLowerCase(), filter=el('db-filter').value;
-    return data.rows.filter(row=>(!filter || (filter==='missing' && row.eligible) || row.stage===filter || (row.stage!=='applied' && row.status===filter) || (filter==='ready'&&row.stage==='applied')) &&
+    return data.rows.filter(row=>(!filter || (filter==='options'&&row.optionLink) || (filter==='missing' && row.eligible) || row.stage===filter || (row.stage!=='applied' && row.status===filter) || (filter==='ready'&&row.stage==='applied')) &&
       (!query||(row.title+' '+row.id).toLowerCase().includes(query)));
   }
   function renderList() {
@@ -50,7 +50,8 @@
     el('db-auto').disabled=busy||(!chosen.length&&scoped);
     el('db-auto').textContent=chosen.length?'선택 '+chosen.length.toLocaleString()+'건 자동 처리':scoped?'선택 항목 자동 처리':'미적용 전체 자동 처리';
     const done=data.rows.filter(row=>row.status==='ready'||row.stage==='applied').length;
-    el('db-summary').textContent=data.at?'전체 '+data.rows.length.toLocaleString()+'건　사용 중 '+done.toLocaleString()+'건　미적용 '+eligible.length.toLocaleString()+'건':
+    const options=data.rows.filter(row=>row.optionLink).length,waiting=data.rows.filter(row=>row.status==='offer_wait').length;
+    el('db-summary').textContent=data.at?'전체 '+data.rows.length.toLocaleString()+'건　사용 중 '+done.toLocaleString()+'건 (반품 옵션 '+options.toLocaleString()+'건)　갱신 대기 '+waiting.toLocaleString()+'건　처리 대상 '+eligible.length.toLocaleString()+'건':
       '운영 DB를 내려받거나 전체 자동 처리를 시작하세요.';
     renderProgress();
     el('db-convert').disabled=busy||!chosen.some(row=>!row.protected&&!['applied','staged'].includes(row.stage));
@@ -66,7 +67,7 @@
       const product=tr.insertCell(); product.textContent=row.title||row.id;
       const sub=document.createElement('small');sub.textContent=row.id;sub.title=row.source;product.append(sub);
       if(row.legacy) {const old=document.createElement('small');old.textContent='이전 링크 '+row.legacy;product.append(old);}
-      const current=tr.insertCell();current.textContent=row.stage==='applied'?'사용 중':labels[row.status]||'확인 필요';
+      const current=tr.insertCell();current.textContent=row.optionLink?'반품 옵션 사용 중':row.stage==='applied'?'사용 중':labels[row.status]||'확인 필요';
       current.title=(row.stage==='applied'?row.converted:row.partner)||row.source;
       const local=tr.insertCell();local.textContent=row.protected&&row.status!=='removed'?'수동 검증 완료':row.note||'—';
       if(row.converted) {const link=document.createElement('small');link.textContent=row.converted;local.append(link);}

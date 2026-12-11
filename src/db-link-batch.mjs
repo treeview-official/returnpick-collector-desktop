@@ -5,8 +5,10 @@ import { issueOnPc } from './partner-worker.mjs';
 import { readLegacyLinks,matchLegacy,hasUsedContext } from './legacy-links.mjs';
 
 const reasons = {already_ready:'이미 적용됨 · 다시 내려받기',changed:'운영 데이터 변경 · 다시 내려받기',option_busy:'다른 작업에서 처리 중',option_unverified:'상품·옵션 검증 보류',
-  protected:'수동 검증 링크',sync_busy:'서버 작업 중 · 잠시 후 재시도',worker_blocked:'발급 서버 확인 필요',
+  protected:'수동 검증 링크',sync_busy:'서버 작업 중 · 잠시 후 재시도',worker_blocked:'발급 서버 확인 필요',offer_wait:'반품 정보 갱신 대기',
   hourly_budget_exhausted:'시간당 발급 한도 도달',api_cooldown:'쿠팡 API 재시도 대기'};
+const offerReasons={stale:'관측 72시간 경과 또는 재확인 필요',price:'반품 최저가 확인 필요',grade:'반품 등급 확인 필요',
+  stock:'반품 옵션 수 확인 필요',sold_out:'품절',mismatch:'상품·옵션 번호 불일치'};
 export class DbLinkBatch {
   constructor(profile,{now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}) {
     this.now=now;
@@ -30,8 +32,10 @@ export class DbLinkBatch {
   view() {
     const rows=this.data.rows.map(row=>{
       const work=this.work[row.id];
-      const eligible=!row.protected && !['ready','removed'].includes(row.status) && !row.partner && work?.stage!=='applied';
-      return {...row,eligible, stage:work?.stage, note:work?.note, converted:work?.result?.shortenUrl};
+      const eligible=!row.protected && !['ready','removed','offer_wait'].includes(row.status) && !row.partner && work?.stage!=='applied';
+      const note=row.optionLink?'반품 옵션 목록 · 기존 링크 재사용':row.status==='offer_wait'?offerReasons[row.offerCheck]:null;
+      return {...row,eligible,optionLink:row.optionLink||(work?.stage==='applied'&&work.options),
+        stage:work?.stage, note:note||work?.note, converted:work?.result?.shortenUrl};
     });
     return {progress:this.progress,at:this.data.at,legacyCount:this.legacy.length,localMode:this.localMode,
       rows:this.localMode?matchLegacy(rows,this.legacy):rows};
@@ -66,10 +70,10 @@ export class DbLinkBatch {
       stats.step='검증한 링크 업로드';
       try {
         await relay('upload',{id:row.id,revision:w.revision,ticket:w.ticket,result:w.result});
-        this.save(row.id,{stage:'applied',note:'사이트 반영 완료',result:w.result});
+        this.save(row.id,{stage:'applied',note:w.options?'반품 옵션 목록 반영 완료':'사이트 반영 완료',result:w.result,options:w.options});
         stats.applied++;
       } catch(error) {
-        if(['changed','already_ready','option_unverified','protected'].includes(error.code)){
+        if(['changed','already_ready','option_unverified','protected','offer_wait'].includes(error.code)){
           hold(row,reasons[error.code]);writeJson(this.workFile,this.work);return;
         }
         this.save(row.id,{...w,note:'업로드 대기 · '+error.message});
@@ -128,11 +132,16 @@ export class DbLinkBatch {
         const result=matches[0];
         const [productId,itemId,vendorItemId]=row.id.split(':').slice(-3);
         const item=identify(row.market,{productId,itemId,vendorItemId,originalUrl:row.source});
-        if(!item || matches.length!==1 || !verifiedResponse(item,result)) {
-          hold(row,result?.landingUrl&&!hasUsedContext(row.source,result.landingUrl)?
-            '반품 상세 조건 누락 · 업로드 보류':'원본·상품 옵션·딥링크 검증 보류');continue;
+        const options=item&&matches.length===1&&verifiedResponse(item,result,true);
+        if(options && row.offerCheck!=='verified') {
+          hold(row,offerReasons[row.offerCheck]||'반품 가격·등급 재확인 필요');continue;
         }
-        this.work[row.id]={stage:'staged',revision:row.revision,ticket:tickets.get(row.id),result,note:'변환 완료 · 업로드 대기'};
+        if(!item || matches.length!==1 || (!options&&!verifiedResponse(item,result))) {
+          hold(row,result?.landingUrl&&!hasUsedContext(row.source,result.landingUrl)?
+            '반품 상세 조건 누락 · 공식 옵션 링크 확인 필요':'원본·상품 옵션·딥링크 검증 보류');continue;
+        }
+        this.work[row.id]={stage:'staged',revision:row.revision,ticket:tickets.get(row.id),result,options,
+          note:options?'반품 옵션 목록 · 서버 확인 대기':'변환 완료 · 업로드 대기'};
         converted.push(row);stats.converted++;
       }
       writeJson(this.workFile,this.work);
@@ -184,10 +193,10 @@ export class DbLinkBatch {
         try {
           if(work?.stage!=='staged') continue;
           await relay('upload',{id:row.id,revision:work.revision,ticket:work.ticket,result:work.result});
-          this.save(row.id,{stage:'applied',note:'사이트 반영 완료',result:work.result});
+          this.save(row.id,{stage:'applied',note:work.options?'반품 옵션 목록 반영 완료':'사이트 반영 완료',result:work.result,options:work.options});
         } catch(error) {
           const note=reasons[error.code] || error.message;
-          if(!['changed','option_unverified','protected','already_ready'].includes(error.code))
+          if(!['changed','option_unverified','protected','already_ready','offer_wait'].includes(error.code))
             this.save(row.id,{...work,note:'업로드 대기 · '+note});
           else this.save(row.id,{stage:'error',note});
           if(!['changed','option_busy','option_unverified','protected','already_ready'].includes(error.code)) break;

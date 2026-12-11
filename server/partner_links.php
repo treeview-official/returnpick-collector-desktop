@@ -49,7 +49,7 @@ function rp_partner_json($file, $missing = false) {
     if (!is_array($value)) throw new RuntimeException('invalid_json');
     return $value;
 }
-function rp_partner_catalogue($file) {
+function rp_partner_catalogue($file,$offerId=null) {
     $data = rp_partner_json($file);
     if (!isset($data['products']) || !is_array($data['products'])) throw new RuntimeException('invalid_catalogue');
     $products = array();
@@ -64,6 +64,8 @@ function rp_partner_catalogue($file) {
             $url = rp_clean_coupang_url($row['originalUrl'] ?? null);
             if (isset($products[$row['id']]) && $products[$row['id']]['sourceUrl'] !== $url) throw new RuntimeException('duplicate_catalogue_id');
             $products[$row['id']] = array('sourceUrl' => $url, 'source' => $source, 'title' => $row['title'] ?? '');
+            if ($source==='returns' && ($offerId===null || $offerId===$row['id']))
+                $products[$row['id']]['offerCheck']=rp_return_evidence($row,$row['id'],time());
         }
     }
     return array('products' => $products, 'complete' => $complete);
@@ -162,22 +164,94 @@ function rp_fresh_target($id, $catalogueFile, $cacheFile = null) {
 function rp_partner_target($id, $catalogueFile, $cacheFile) {
     if (rp_fresh_id_valid($id)) return rp_fresh_target($id, $catalogueFile, $cacheFile);
     if (!rp_partner_id_valid($id)) return array('status' => 400, 'url' => null);
-    try { $catalogue = rp_partner_catalogue($catalogueFile); }
+    try { $catalogue = rp_partner_catalogue($catalogueFile,$id); }
     catch (Throwable $error) { return array('status' => 503, 'url' => null); }
     $source = $catalogue['products'][$id]['sourceUrl'] ?? null;
     if (!$source) return array('status' => 404, 'url' => null);
     try { $cache = rp_partner_json($cacheFile, true); }
     catch (Throwable $error) { $cache = null; }
-    return array('status'=>302,'url'=>rp_ready_url($cache,$id,$source) ?? $source);
+    return array('status'=>302,'url'=>rp_ready_url($cache,$id,$source,$catalogue['products'][$id]['offerCheck'] ?? null) ?? $source);
 }
-function rp_ready_url($cache,$id,$source) {
+// A product-options link is never treated as a preselected return. Its use is
+// conditional on the CURRENT listing. No click, URL rewrite, or permanent approval.
+function rp_return_evidence($row,$id,$now) {
+    if (!is_array($row) || !is_string($id) || !preg_match('/^[1-9]\d*:[1-9]\d*:[1-9]\d*$/D',$id) ||
+        explode(':',$id)!==array($row['productId']??null,$row['itemId']??null,$row['vendorItemId']??null)) return 'mismatch';
+    if (!empty($row['soldOut'])) return 'sold_out';
+    $stamp=$row['observedAt']??null;
+    if (!is_string($stamp) || !preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/D',$stamp) ||
+        !($at=strtotime($stamp)) || $at>$now+300 || $at<$now-72*3600) return 'stale';
+    if (isset($row['priceCheck']) && (!is_array($row['priceCheck']['fields']??null) ||
+        !in_array('usedLowestPrice',$row['priceCheck']['fields'],true))) return 'stale';
+    $summary=$row['usedOfferSummary']??null;
+    $price=$row['usedLowestPrice']??null;
+    $count=$row['displayedOfferCount']??null;
+    if (!is_string($summary) || strlen($summary)>2048 || !is_int($price) || $price<=0 ||
+        preg_match_all('/최저\s*([0-9,]+)\s*원/u',$summary,$prices)!==1 ||
+        str_replace(',','',$prices[1][0])!==(string)$price) return 'price';
+    if (!is_int($count) || $count<1 || !preg_match('/\(([0-9,]+)\)/',$summary,$m) ||
+        str_replace(',','',$m[1])!==(string)$count) return 'stock';
+    if (!is_array($row['conditionLabels']??null)) return 'grade';
+    foreach ($row['conditionLabels'] as $label) {
+        if (is_string($label) && preg_match('/^반품\s*-\s*(최상|상|중|하)$/uD',$label,$m) &&
+            preg_match('/반품\s*-\s*'.$m[1].'(?=\s|,|\(|$)/u',$summary)) return 'verified';
+    }
+    return 'grade';
+}
+function rp_option_wrapper_tag($url,$id) {
+    if (!is_string($url) || strpos($url,'https://link.coupang.com/re/AFFSDP?')!==0) return null;
+    $tokens=rp_partner_landing_tokens($url);
+    if (!$tokens || isset($tokens['landingType']) ||
+        array($tokens['productId']??null,$tokens['itemId']??null,$tokens['vendorItemId']??null)!==explode(':',$id)) return null;
+    $fields=array();
+    foreach (explode('&',parse_url($url,PHP_URL_QUERY)) as $pair) {
+        $part=explode('=',$pair,2);
+        if (!in_array($part[0],array('pageKey','pageType','productId','itemId','vendorItemId','lptag','traceid'),true) ||
+            isset($fields[$part[0]]) || empty($part[1])) return null;
+        $fields[$part[0]]=urldecode($part[1]);
+    }
+    return $fields['lptag']??null;
+}
+function rp_option_candidate($cache,$id,$record) {
+    if (!is_string($id) || !preg_match('/^[1-9]\d*:[1-9]\d*:[1-9]\d*$/D',$id) ||
+        ($record['status']??'')!=='needs_review' || ($record['reason']??'')!=='used_context_review' ||
+        ($record['validation']['method']??'')==='manual_browser' ||
+        !is_string($record['shortenUrl']??null) || !preg_match('~^https://link\.coupang\.com/a/[A-Za-z0-9_-]{1,256}$~D',$record['shortenUrl'])) return false;
+    $pilot=$cache['pilotValidation']??null;
+    $pid=$pilot['id']??'';
+    $ref=$cache['links'][$pid]??null;
+    if (!$pid || ($ref['status']??'')!=='ready' || ($ref['validation']['method']??'')!=='manual_browser' ||
+        empty($ref['validation']['optionsConfirmed']) || empty($ref['validation']['priceConfirmed']) ||
+        empty($pilot['sourceHash']) || $pilot['sourceHash']!==($ref['sourceHash']??null)) return false;
+    $tag=rp_option_wrapper_tag($ref['landingUrl']??null,$pid);
+    return $tag && $tag===rp_option_wrapper_tag($record['landingUrl']??null,$id);
+}
+function rp_option_source($id,$source) {
+    return rp_partner_option_matches($id,$source) && strpos($source,'https://www.coupang.com/vp/products/'.explode(':',$id)[0].'?')===0 &&
+        (rp_partner_offer_tokens($source)['landingType']??null)==='USED_DETAIL';
+}
+function rp_offer_record($cache,$id,$source) {
     if (!rp_partner_cache_valid($cache) || !$source) return null;
     $hash = hash('sha256',$source);
     $record = $cache['links'][$id] ?? null;
     if (($record['sourceHash'] ?? '') !== $hash) $record = $cache['preissued'][$id][$hash] ?? null;
-    if (($record['status'] ?? '') !== 'ready' || ($record['sourceHash'] ?? '') !== $hash ||
+    return ($record['sourceHash']??null)===$hash ? $record : null;
+}
+function rp_ready_url($cache,$id,$source,$offerCheck=null) {
+    $record=rp_offer_record($cache,$id,$source);
+    if (!$record) return null;
+    if ($offerCheck==='verified' &&
+        rp_option_candidate($cache,$id,$record) && rp_option_source($id,$source)) return $record['shortenUrl'];
+    if (($record['status'] ?? '') !== 'ready' ||
         !rp_valid_partner_short_url($record['shortenUrl'] ?? null)) return null;
     return $record['shortenUrl'];
+}
+function rp_option_record($cache,$id,$source,$result,$now) {
+    if (!rp_option_source($id,$source) || rp_partner_landing_check($source,$result['landingUrl']??null)!=='used_context_review') return null;
+    $row=array('sourceHash'=>hash('sha256',$source),'landingUrl'=>$result['landingUrl'],
+        'shortenUrl'=>$result['shortenUrl']??null,'status'=>'needs_review','reason'=>'used_context_review',
+        'updatedAt'=>gmdate('c',$now),'validation'=>array('method'=>'product_options','identifiersPreserved'=>true));
+    return rp_option_candidate($cache,$id,$row)?$row:null;
 }
 function rp_partner_offer_tokens($url) {
     $source = rp_clean_coupang_url($url);

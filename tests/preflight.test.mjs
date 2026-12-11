@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
-import { identify, verifiedResponse, prepareLinks } from '../src/preflight.mjs';
+import { identify, verifiedResponse, prepareLinks, returnOffer } from '../src/preflight.mjs';
 import { issueOnPc } from '../src/partner-worker.mjs';
 import { ServerSync } from '../src/sync.mjs';
 import { LinkQueue } from '../src/link-queue.mjs';
@@ -39,6 +39,35 @@ test('PC: do not lose a return option, accept a valid wrapper, reject wrong or d
   assert(!verifiedResponse(p,{...r,landingUrl:r.landingUrl.replace('33','44')}));
 });
 
+test('return offer requires recent consistent price, quantity and return grade',()=>{
+  const now=Date.now(),row={...item(5,true),observedAt:new Date(now).toISOString(),usedLowestPrice:12300,
+    usedOfferSummary:'새 상품, 반품 - 최상 (3)최저12,300원',displayedOfferCount:3,conditionLabels:['새 상품','반품 - 최상']};
+  assert(returnOffer(row,now));
+  for(const bad of [{usedLowestPrice:100},{conditionLabels:['반품 - 상']},{soldOut:true},{displayedOfferCount:2},
+    {observedAt:new Date(now-73*3600000).toISOString()},{priceCheck:{fields:['listedPrice']}}])
+    assert.equal(returnOffer({...row,...bad},now),null);
+});
+test('approved options hash reuses current evidence with zero API calls; stale evidence stays local',async()=>{
+  const row={...item(5,true),observedAt:new Date().toISOString(),usedLowestPrice:12300,
+    usedOfferSummary:'새 상품, 반품 - 중 (3)최저12,300원',displayedOfferCount:3,conditionLabels:['반품 - 중']};
+  const p=identify('returns',row),client={request:async op=>{assert.equal(op,'index');
+    return {version:1,ready:{},review:{[p.id]:p.hash},options:{[p.id]:[p.hash]}};}};
+  assert.equal((await prepareLinks(batch([row],'returns'),client)).wire.data.productCount,1);
+  assert.equal((await prepareLinks(batch([{...row,soldOut:true}],'returns'),client)).wire,null);
+});
+test('only the known official options wrapper can omit USED_DETAIL',async()=>{
+  const row={...item(5,true),observedAt:new Date().toISOString(),usedLowestPrice:12300,
+    usedOfferSummary:'반품 - 중 (3)최저12,300원',displayedOfferCount:3,conditionLabels:['반품 - 중']};
+  const p=identify('returns',row),landingUrl='https://link.coupang.com/re/AFFSDP?pageKey=5&itemId=22&vendorItemId=33&lptag=test';
+  const result={originalUrl:p.source,landingUrl,shortenUrl:'https://link.coupang.com/a/sample'};
+  assert(!verifiedResponse(p,result));assert(verifiedResponse(p,result,true));
+  for(const url of [landingUrl+'&landingType=NEW',landingUrl+'&itemId=22',landingUrl.replace('=33','=44'),landingUrl+'&url=x',landingUrl+'&lptag=test'])
+    assert(!verifiedResponse(p,{...result,landingUrl:url},true));
+  const client=mock(),real=client.request;
+  client.request=async(op,x)=>{if(op==='commit') assert.equal(x.rows[0].offer.usedLowestPrice,12300);return real(op,x);};
+  client.issue=async()=>({status:200,body:{rCode:'0',data:[result]}});
+  assert.equal((await prepareLinks(batch([row],'returns'),client)).wire.data.productCount,1);
+});
 test('PC signs a batch and maps results by original URL, with no secret in output',async()=>{
   const sources=[item(1).originalUrl,item(2).originalUrl];
   const result=await issueOnPc(sources,{access:'test-access',secret:'test-secret'},async(url,init)=>{

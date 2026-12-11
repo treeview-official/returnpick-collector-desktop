@@ -30,7 +30,7 @@ export function identify(market,row) {
   } catch { return null; }
 }
 
-export function verifiedResponse(item,result) {
+export function verifiedResponse(item,result,optionsOnly=false) {
   try {
     if(result.originalUrl!==item.source || result.shortenUrl.length>2048) return false;
     const short=parse(result.shortenUrl), landing=parse(result.landingUrl), original=parse(item.source);
@@ -39,8 +39,33 @@ export function verifiedResponse(item,result) {
     if(landing.hostname==='link.coupang.com') {
       if(original.hostname==='trip.coupang.com' || landing.pathname!=='/re/AFFSDP' || q.get('pageKey')!==pid || (q.get('pageType')??'PRODUCT')!=='PRODUCT') return false;
     } else if(landing.pathname!==original.pathname || landing.hostname!==original.hostname) return false;
-    return (q.get('productId')??pid)===pid && ['itemId','vendorItemId','landingType'].every(k=>q.get(k)===original.searchParams.get(k));
+    if((q.get('productId')??pid)!==pid || !['itemId','vendorItemId'].every(k=>q.get(k)===original.searchParams.get(k))) return false;
+    if(!optionsOnly) return q.get('landingType')===original.searchParams.get('landingType');
+    const allowed=new Set(['pageKey','pageType','productId','itemId','vendorItemId','lptag','traceid']);
+    return /^\d+:\d+:\d+$/.test(item.id) && original.hostname==='www.coupang.com' &&
+      original.searchParams.get('landingType')==='USED_DETAIL' && !q.has('landingType') &&
+      landing.hostname==='link.coupang.com' && q.has('lptag') &&
+      [...q].every(([k,v])=>allowed.has(k)&&v&&q.getAll(k).length===1) &&
+      /^https:\/\/link\.coupang\.com\/a\/[A-Za-z0-9_-]{1,256}$/.test(result.shortenUrl);
   } catch {return false;}
+}
+
+// Send only the observed offer fields. The server independently checks the
+// catalogue, the official wrapper IDs and the verified account's partner tag.
+export function returnOffer(row,now=Date.now()) {
+  const {productId,itemId,vendorItemId,conditionLabels,usedLowestPrice,usedOfferSummary,displayedOfferCount,observedAt,soldOut}=row;
+  const at=Date.parse(observedAt);
+  if(soldOut || !Number.isFinite(at) || at<now-72*3600000 || at>now+300000 ||
+     (row.priceCheck&&!row.priceCheck.fields?.includes('usedLowestPrice')) ||
+     !Number.isSafeInteger(usedLowestPrice)||usedLowestPrice<=0||!Number.isSafeInteger(displayedOfferCount)||displayedOfferCount<1||
+     typeof usedOfferSummary!=='string'||!Array.isArray(conditionLabels)) return null;
+  const prices=[...usedOfferSummary.matchAll(/최저\s*([\d,]+)\s*원/g)];
+  const grades=[...usedOfferSummary.matchAll(/반품\s*-\s*(최상|상|중|하)(?=\s|,|\(|$)/g)].map(m=>m[1]);
+  if(prices.length!==1||prices[0][1].replaceAll(',','')!==String(usedLowestPrice)||
+     usedOfferSummary.match(/\(([\d,]+)\)/)?.[1].replaceAll(',','')!==String(displayedOfferCount)||
+     !conditionLabels.some(s=>grades.includes(/^반품\s*-\s*(최상|상|중|하)$/.exec(s)?.[1]))) return null;
+  return {productId:String(productId),itemId:String(itemId),vendorItemId:String(vendorItemId),
+    conditionLabels,usedLowestPrice,usedOfferSummary,displayedOfferCount,observedAt,soldOut};
 }
 
 export function preflightClient(server,keys,fetcher=fetch) {
@@ -70,6 +95,9 @@ export async function prepareLinks(batch,client,{notify=()=>{},now=Date.now,stop
     if(!item || seen.has(item.id)) {review.push(row);continue;}
     seen.add(item.id);
     if(index.ready[item.id]?.includes(item.hash)) ready.add(row);
+    else if(source==='returns' && index.options?.[item.id]?.includes(item.hash)) {
+      if(returnOffer(row,now())) ready.add(row); else review.push(row);
+    }
     else if(index.review[item.id]===item.hash) review.push(row);
     else pending.push(item);
   }
@@ -106,9 +134,13 @@ export async function prepareLinks(batch,client,{notify=()=>{},now=Date.now,stop
     const rows=[];
     for(const item of group) {
       const matches=body.data.filter(r=>r.originalUrl===item.source);
-      if(matches.length!==1 || !verifiedResponse(item,matches[0])) {review.push(item.row);continue;}
+      if(matches.length!==1) {review.push(item.row);continue;}
+      let offer=null;
+      if(!verifiedResponse(item,matches[0])) {
+        if(!verifiedResponse(item,matches[0],true)||!(offer=returnOffer(item.row,now()))) {review.push(item.row);continue;}
+      }
       const {originalUrl,landingUrl,shortenUrl}=matches[0];
-      rows.push({id:item.id,originalUrl,landingUrl,shortenUrl});
+      rows.push({id:item.id,originalUrl,landingUrl,shortenUrl,...(offer?{offer}:{})});
     }
     if(rows.length) {
       const {accepted}=await client.request('commit',{rows});

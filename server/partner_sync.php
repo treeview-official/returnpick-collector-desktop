@@ -117,6 +117,7 @@ function rp_partner_candidates($catalogue, $cache, $id, $retryReview = false) {
         $source = $row['sourceUrl'];
         if ($source === null) { $result['invalid']++; continue; }
         $record = $cache['links'][$productId] ?? null;
+        if (rp_ready_url($cache,$productId,$source,$row['offerCheck']??null)) { $result['ready']++; continue; }
         if (is_array($record) && ($record['sourceHash'] ?? '') === hash('sha256', $source)) {
             // A reviewed API response without a short URL is terminal for this source until an explicit retry.
             if (($record['status'] ?? '') === 'needs_review' && !$retryReview) { $result['review']++; continue; }
@@ -218,6 +219,10 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
                     continue; // The resolver already ignores stale records; normal issuance handles the new URL.
                 }
                 $audit['checked']++;
+                if (rp_option_candidate($cache,$productId,$record) &&
+                    rp_ready_url($cache,$productId,$source,$catalogue['products'][$productId]['offerCheck']??null)) {
+                    $audit['matched']++; continue;
+                }
                 if (($record['status'] ?? '') !== 'ready') { $audit['review']++; continue; }
                 $check = rp_partner_landing_check($source,$record['landingUrl'] ?? null);
                 $manual = ($record['validation']['method'] ?? '') === 'manual_browser' &&

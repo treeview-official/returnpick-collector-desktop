@@ -155,7 +155,7 @@ else {
   if (smoke) {
     try {
       collector.dbLinks.data={at:1,rows:Array.from({length:65},(_,i)=>({
-        id:String(i), title:'옵션 '+i, status:i===0?'ready':'pending',protected:i===1
+        id:String(i), title:'옵션 '+i, status:i===0?'ready':i===1?'offer_wait':'pending',optionLink:i===0,offerCheck:i===1?'price':'verified'
       }))};
       // The isolated smoke profile must never request an actual issuance.
       const originalAction=collector.dbLinkAction.bind(collector);
@@ -174,6 +174,8 @@ else {
         await window.collector.dbLinks('view');
         if (document.getElementById('db-screen').hidden || !document.getElementById('collect-screen').hidden) throw Error('DB tab unavailable');
         const dbControl=id=>document.getElementById('db-'+id);
+        if(!dbControl('rows').textContent.includes('반품 옵션 사용 중') || !dbControl('rows').textContent.includes('반품 최저가 확인 필요'))
+          throw Error('return option labels missing');
         dbControl('all').click();
         if(!dbControl('auto').textContent.includes('63건') || dbControl('rows').querySelectorAll('input:disabled').length!==2)
           throw Error('DB ready or protected skip failed');
