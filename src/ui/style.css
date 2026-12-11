@@ -9,3 +9,42 @@
 #server-status.ok{color:#198967}
 #server-status.warn{color:#a96515}
 @media(max-width:940px){.server-form{grid-template-columns:1fr 1fr 1fr}}
+
+.options{flex-wrap:wrap}.speed{margin-left:0}.run-actions{flex-wrap:wrap}.run-actions>span{min-width:0;overflow-wrap:anywhere}
+.stage-flow{margin:0 0 19px}
+.stage-flow ol{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;list-style:none;margin:0;padding:0}
+.stage-flow li{display:grid;gap:3px;align-content:start;min-width:0;padding:9px 11px;border:1px solid #e3e8f1;border-radius:9px;background:#fafbfe;font-size:11px;color:#63728b;overflow-wrap:anywhere}
+.stage-flow li b{font-size:12px;color:#23314c}
+.stage-flow li small{font-size:10px;color:#7a879f}
+.stage-flow li em{font-style:normal;font-size:10px;font-weight:600;min-height:14px}
+.stage-flow li[aria-current]{border:1.5px solid #2b60f4;background:#f5f8ff;padding:8.5px 10.5px}
+.stage-flow li[data-state=off]{opacity:.55}
+.stage-flow li[data-state=waiting] em{color:#245bfa}
+.stage-flow li[data-state=confirmed] em{color:#198967}
+.stage-flow li[data-state=blocked] em,.stage-flow li[data-state=stopped] em,.stage-flow li[data-state=local] em,.stage-flow li[data-state=empty] em{color:#a96515}
+.stage-upload{margin:9px 0 0;padding:8px 11px;border-radius:7px;background:#f0f3f8;border-left:3px solid #8b95a9;font-size:11px;color:#46556f;overflow-wrap:anywhere}
+.stage-upload[data-status=waiting]{border-color:#245bfa;background:#edf2ff}
+.stage-upload[data-status=confirmed]{border-color:#198967;background:#e8f8f0}
+.stage-upload[data-status=local],.stage-upload[data-status=empty],.stage-upload[data-status=blocked],.stage-upload[data-status=stopped]{border-color:#a96515;background:#fff3e4}
+@media(max-width:940px){.stage-flow ol{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.server-fields{display:contents;border:0;margin:0;padding:0;min-width:0}
+.server-fields:disabled input{background:#f3f5f9}
+.server-toggle{margin:0 0 8px;font-size:12px;color:#52617a}
+.server-note{margin:0 0 12px;font-size:11px;color:#7a879f;overflow-wrap:anywhere}
+.stage-caption{margin:0 0 7px;font-size:10px;color:#8b95a9}
+.stage-flow li[data-state=running] em{color:#245bfa}
+#server-required{margin:0 0 13px}
+@media(max-width:940px){.schedule-note{display:block;margin-left:0}.autorun-row,.options{row-gap:8px}}
+@media(max-width:940px){.schedule-note{display:block;margin-left:0}.options{row-gap:8px}}
+
+/* 1.5.0: four sources and a fifth (Rocket Fresh) stage */
+.sources{grid-template-columns:repeat(4,minmax(0,1fr))}
+.source-symbol.fresh{background:#e8f8f0;color:#198967}
+.options{flex-wrap:wrap;row-gap:8px}
+.stage-flow ol{grid-template-columns:repeat(5,minmax(0,1fr))}
+.stage-flow li[data-state=skipped] em{color:#a96515}
+.stage-upload[data-status=skipped]{border-color:#a96515;background:#fff3e4}
+@media(max-width:940px){.sources{grid-template-columns:repeat(2,minmax(0,1fr))}.stage-flow ol{grid-template-columns:repeat(3,minmax(0,1fr))}}
+
+.brand-heading{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px}
+.version-badge{display:inline-block;white-space:nowrap;border:1px solid #cbdaf5;border-radius:6px;background:#eef4ff;color:#274d85;padding:3px 8px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.35}

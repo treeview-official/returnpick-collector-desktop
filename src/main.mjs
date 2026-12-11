@@ -45,7 +45,8 @@ else {
   app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.show(); } });
   await app.whenReady();
   Menu.setApplicationMenu(null);
-  collector = new Collector(app.getPath('userData'), path.join(app.getPath('documents'), 'ReturnPick', 'exports'), app.getVersion());
+  const runningVersion = app.getVersion();
+  collector = new Collector(app.getPath('userData'), path.join(app.getPath('documents'), 'ReturnPick', 'exports'), runningVersion);
   const testMode = smoke || probe || collectTest || collectAll;
   // Windows login → start this app with --autorun. Portable builds run from a temp folder, so register the real EXE.
   const applyLoginItem = config => {
@@ -57,7 +58,7 @@ else {
   collector.on('settings', applyLoginItem);
   window = new BrowserWindow({
     width: 1080, height: 820, minWidth: 880, minHeight: 710,
-    title: 'ReturnPick Collector', backgroundColor: '#f5f7fb',
+    title: `ReturnPick Collector v${runningVersion}`, backgroundColor: '#f5f7fb',
     webPreferences: { preload: path.join(here, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, backgroundThrottling: false }
   });
   const uiPath = path.join(here, 'ui', 'index.html');
@@ -134,7 +135,7 @@ else {
     } catch (error) { console.error(error.message); await collector.shutdown(); app.exit(1); }
   }
   if (collectTest) {
-    const source = process.argv.includes('--specials') ? 'specials' : process.argv.includes('--goldbox') ? 'goldbox' : 'returns';
+    const source = process.argv.includes('--rocketfresh') ? 'rocketfresh' : process.argv.includes('--specials') ? 'specials' : process.argv.includes('--goldbox') ? 'goldbox' : 'returns';
     const outputDir = path.join(diagnostics, 'live-test', source);
     collector.settings({ sourceKey: source, outputDir });
     const stopAfter = state => { if (state.phase === 'running' && state.actions >= 2) collector.stop(); };
@@ -162,9 +163,40 @@ else {
         await window.collector.dbLinks('view');
         if (document.getElementById('db-screen').hidden || !document.getElementById('collect-screen').hidden) throw Error('DB tab unavailable');
         document.getElementById('collect-tab').click();
-        return { bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
+        const freshToggle = document.getElementById('collect-rocketfresh'), freshSource = document.querySelector('[data-source="rocketfresh"]');
+        const secretFree = !/tokenEnc|"token"|partnerKeys"|secret"/.test(JSON.stringify(state));
+        return { appVersion: state.appVersion, versionLabel: document.querySelector('header #app-version')?.textContent, footerVersion: document.querySelector('footer #footer-version')?.textContent, bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, freshControls: !!freshToggle && !!freshSource, freshDefaultOff: state.config.collectRocketFresh === false && freshToggle?.checked === false, secretFree, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
       })()`);
-      if (!result.bridge || !result.registeredControls || !result.registeredDefaultOff || !result.specials || !result.nodeBlocked || result.overflow) throw new Error(JSON.stringify(result));
+      const expectedTitle = `ReturnPick Collector v${runningVersion}`;
+      if (result.appVersion !== runningVersion || result.versionLabel !== `실행 버전 ${runningVersion}` || result.footerVersion !== expectedTitle || result.title !== expectedTitle || window.getTitle() !== expectedTitle) throw Error('실행 버전 표시 확인 실패: ' + JSON.stringify(result));
+      if (!result.bridge || !result.registeredControls || !result.registeredDefaultOff || !result.freshControls || !result.freshDefaultOff || !result.secretFree || !result.specials || !result.nodeBlocked || result.overflow) throw new Error(JSON.stringify(result));
+      // Exercise the actual renderer in the temporary profile. Never open a market, provision a token or send an upload.
+      const preview = await collector.settings({ sourceKey: 'all', checkRegisteredPrices: true, collectRocketFresh: true });
+      if (preview.server.configured) throw Error('격리 프로필에 서버 설정이 있습니다.');
+      const stageUi = await window.webContents.executeJavaScript(`(async () => {
+        const base = await window.collector.state(); render(base);
+        const cards = [...document.querySelectorAll('#stage-flow [data-stage]')];
+        const order = cards.map(card => card.dataset.stage).join(',');
+        const missingHint = !document.getElementById('server-required').hidden;
+        const prior = {market:'returns',status:'confirmed',message:'fixture'}, current = {market:'goldbox',status:'waiting',message:'fixture'};
+        render({...base,busy:true,currentSource:'goldbox',stageUpload:current,stageHistory:{returns:prior,goldbox:current}});
+        const waitLocks = document.getElementById('start').disabled && !document.getElementById('stop').disabled && document.getElementById('server-fields').disabled;
+        const savedHistory = cards[0].dataset.state === 'confirmed' && cards[1].getAttribute('aria-current') === 'step';
+        render(base);
+        const skipped = {market:'rocketfresh',status:'skipped',message:'fixture'};
+        render({...base,stageUpload:skipped,stageHistory:{returns:prior,rocketfresh:skipped}});
+        const freshSkipShown = cards[4].dataset.state === 'skipped' && cards[0].dataset.state === 'confirmed' && !document.getElementById('stage-upload').hidden;
+        render(base);
+        return {stageOrder:order==='returns,goldbox,specials,registered,rocketfresh',missingHint,waitLocks,savedHistory,freshSkipShown};
+      })()`);
+      const stageLayout = {};
+      for (const width of [880, 1080]) {
+        window.setContentSize(width, 820);
+        stageLayout[width] = await window.webContents.executeJavaScript(`new Promise(resolve => {
+          let attempts=0; const check=()=>{ if (Math.abs(innerWidth-${width})<=2 || ++attempts>=40) { const badge=document.querySelector('header #app-version'), b=badge.getBoundingClientRect(), h=document.querySelector('header h1').getBoundingClientRect(), save=document.querySelector('header .private-label').getBoundingClientRect(); resolve(Math.abs(innerWidth-${width})<=2 && document.documentElement.scrollWidth<=innerWidth && !document.getElementById('stage-flow').hidden && badge.checkVisibility() && b.width>0 && b.left>=h.right && b.right<=save.left && b.top>=0 && b.bottom<=innerHeight); } else setTimeout(check,50); }; check(); })`);
+      }
+      Object.assign(result, stageUi, { stageLayout });
+      if (![...Object.values(stageUi),...Object.values(stageLayout)].every(v=>v===true)) throw Error('단계 UI 확인 실패: '+JSON.stringify(result));
       // Hidden-window test runs may suspend animation frames; keep this wait bounded.
       await Promise.race([window.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))'), new Promise(resolve => setTimeout(resolve, 1500))]);
       let png;
@@ -174,6 +206,8 @@ else {
       }
       const folder = diagnostics; fs.mkdirSync(folder, { recursive: true });
       fs.writeFileSync(path.join(folder, 'smoke.png'), png.toPNG());
+      const brandRect = await window.webContents.executeJavaScript(`(() => { const b=document.querySelector('header .brand').getBoundingClientRect(); return {x:Math.max(0,Math.floor(b.x)-10),y:Math.max(0,Math.floor(b.y)-10),width:Math.ceil(b.width)+20,height:Math.ceil(b.height)+20}; })()`);
+      fs.writeFileSync(path.join(folder, 'version-header.png'), (await window.webContents.capturePage(brandRect)).toPNG());
       fs.writeFileSync(path.join(folder, 'smoke.json'), JSON.stringify(result, null, 2));
       console.log('SMOKE_OK', JSON.stringify(result));
       await collector.shutdown(); app.exit(0);

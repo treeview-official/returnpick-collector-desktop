@@ -1,12 +1,45 @@
 const $ = id => document.getElementById(id);
 let state, toastTimer, queue = Promise.resolve(), serverFormDirty = false;
 const labels = { idle: '준비됨', running: '수집 중', stopping: '저장 준비 중', complete: '수집 완료', partial: '부분 저장', error: '확인 필요' };
-const sourceLabels = { returns: '반품마켓', goldbox: '골드박스', specials: '판매자특가', registered: '등록 링크 가격 점검' };
+const sourceLabels = { returns: '반품마켓', goldbox: '골드박스', specials: '판매자특가', registered: '등록 링크 가격 점검', rocketfresh: '로켓프레시' };
+const stamp = value => new Date(value).toLocaleString('ko-KR', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const time = value => new Date(value).toLocaleTimeString('ko-KR', { hour12: false, hour: '2-digit', minute: '2-digit' });
-function renderServer(server, config) {
+const stageMarkets = ['returns', 'goldbox', 'specials', 'registered', 'rocketfresh'];
+const stageStatus = { waiting: 'DB 저장 대기', confirmed: '서버 저장 확인', local: '내 PC 저장', empty: '전송 생략', blocked: '확인 필요', stopped: '중지됨', skipped: '건너뜀' };
+const freshEnabled = config => config.sourceKey === 'rocketfresh' || (config.sourceKey === 'all' && config.collectRocketFresh === true);
+const validStage = rec => rec && stageMarkets.includes(rec.market) && Object.hasOwn(stageStatus, rec.status) ? rec : null;
+function renderStage(config, busy) {
+  const stage = validStage(state.stageUpload), history = state.stageHistory || {};
+  const waiting = stage?.status === 'waiting';
+  const records = Object.fromEntries(stageMarkets.map(market => [market, stage?.market === market ? stage : validStage(history[market])?.market === market ? history[market] : null]));
+  const active = busy ? (stageMarkets.includes(state.currentSource) ? state.currentSource : waiting ? stage.market : null) : waiting ? stage.market : null;
+  const all = config.sourceKey === 'all', fourth = config.checkRegisteredPrices === true, fifth = freshEnabled(config);
+  const any = stageMarkets.some(market => records[market]);
+  $('stage-flow').hidden = !all && !any && !active;
+  document.querySelectorAll('[data-stage]').forEach(item => {
+    const market = item.dataset.stage, current = active === market;
+    // The running market shows its own progress unless its upload record is the live one.
+    const rec = current && stage?.market !== market ? null : records[market];
+    const off = ((market === 'registered' && !fourth) || (market === 'rocketfresh' && !fifth)) && !current && !rec;
+    item.dataset.state = rec ? rec.status : current ? 'running' : off ? 'off' : '';
+    if (current) item.setAttribute('aria-current', 'step'); else item.removeAttribute('aria-current');
+    item.lastElementChild.textContent = rec ? stageStatus[rec.status] : current ? (market === 'registered' ? '점검 중' : '수집 중') : off ? '꺼짐' : '';
+  });
+  const caption = $('stage-caption');
+  caption.textContent = busy || waiting ? '진행 중인 회차' : (any ? '지난 회차 결과' : '') + (state.nextRunAt ? `${any ? ' · ' : ''}다음 수집 ${time(state.nextRunAt)} 예약` : '');
+  caption.hidden = $('stage-flow').hidden || !caption.textContent;
+  const line = $('stage-upload');
+  line.hidden = !stage;
+  line.dataset.status = stage?.status || '';
+  line.textContent = stage ? `서버 저장 · ${sourceLabels[stage.market]} · ${stageStatus[stage.status]}${typeof stage.message === 'string' && stage.message ? ' · ' + stage.message.slice(0, 160) : ''}` : '';
+  return waiting;
+}
+function renderServer(server, config, locked) {
+  const enabled = config.uploadEnabled !== false;
   const status = $('server-status');
   let text = '설정 전 · 내 PC에만 저장', tone = '';
-  if (server.configured) {
+  if (!enabled) text = '서버 자동 저장 꺼짐 · 내 PC에만 저장';
+  else if (server.configured) {
     if (server.lastUploadError) { text = `업로드 재시도 대기 ${server.outbox}건 · ${server.lastUploadError}`; tone = 'warn'; }
     else if (server.awaitingDb) text = `서버 접수됨 · DB 저장 확인 대기 ${server.outbox}건`;
     else if (server.lastPollError) { text = `서버 연결 확인 필요 · ${server.lastPollError}`; tone = 'warn'; }
@@ -29,44 +62,69 @@ function renderServer(server, config) {
       .map(([key,label]) => `${label} ${links[key].toLocaleString()}개`);
     partner.textContent = ['PC 딥링크 · '+states[links.state], ...counts].join(' · ');
   }
-  $('save-target').textContent = server.configured ? '내 PC + 서버 DB에 저장' : '내 PC에 저장';
+  $('save-target').textContent = enabled && server.configured ? '내 PC + 서버 DB에 저장' : '내 PC에 저장';
   if (!serverFormDirty) {
     $('server-url').value = config.serverUrl || '';
     $('server-agent').value = config.agent || '';
     $('server-token').placeholder = server.tokenSet ? '저장됨 (바꿀 때만 입력)' : '서버에서 발급한 업로드 토큰';
   }
-  $('server-test').disabled = $('server-flush').disabled = $('server-latest').disabled = !server.configured;
+  $('server-test').disabled = $('server-flush').disabled = $('server-latest').disabled = !enabled || !server.configured || locked;
+  $('server-enabled').checked = enabled; $('server-enabled').disabled = locked;
+  $('server-fields').disabled = locked;
+  const note = $('server-note');
+  note.hidden = !locked && enabled && server.configured;
+  note.textContent = locked ? '실행 중에는 서버 설정을 바꿀 수 없습니다. 중지한 뒤 변경하세요.' : !enabled ? '꺼져 있어 결과를 내 PC에만 저장합니다. 3개 모두·4·5단계도 서버 없이 진행합니다.' : '서버 설정 전에는 3개 모두·4단계 회차가 시작되지 않습니다. 단독 수집과 수동 가격 점검은 내 PC에 저장합니다.';
+}
+function renderVersion(value) {
+  const version = typeof value === 'string' ? value.trim() : '';
+  const title = version ? `ReturnPick Collector v${version}` : 'ReturnPick Collector';
+  const label = version ? `실행 버전 ${version}` : '버전 확인 불가';
+  const badge = $('app-version'), footer = $('footer-version');
+  if (badge.textContent !== label) badge.textContent = label;
+  if (footer.textContent !== title) footer.textContent = title;
+  if (document.title !== title) document.title = title;
 }
 function render(next) {
   state = next;
+  renderVersion(state.appVersion);
   const { config, busy } = state;
+  const stageWaiting = renderStage(config, busy);
   const all = config.sourceKey === 'all';
   const saved = all ? null : state.lastResults[config.sourceKey];
   document.querySelectorAll('[data-source]').forEach(button => {
-    const selected = all || button.dataset.source === config.sourceKey;
-    button.classList.toggle('selected', selected); button.setAttribute('aria-pressed', String(selected)); button.disabled = busy;
+    const selected = all ? (button.dataset.source !== 'rocketfresh' || config.collectRocketFresh === true) : button.dataset.source === config.sourceKey;
+    button.classList.toggle('selected', selected); button.setAttribute('aria-pressed', String(selected)); button.disabled = busy || stageWaiting;
   });
   $('all').checked = all;
   $('repeat').checked = config.repeat; $('interval').value = config.intervalMinutes; $('pause').value = config.pauseMs; $('autorun').checked = config.autoRun;
   $('check-registered-prices').checked = config.checkRegisteredPrices === true;
-  for (const id of ['all', 'repeat', 'interval', 'pause', 'choose', 'check-registered-prices']) $(id).disabled = busy;
+  $('collect-rocketfresh').checked = config.collectRocketFresh === true;
+  for (const id of ['all', 'repeat', 'interval', 'pause', 'choose', 'check-registered-prices', 'collect-rocketfresh']) $(id).disabled = busy || stageWaiting;
   $('status').textContent = (labels[state.phase] || state.phase) + (busy && state.currentSource && sourceLabels[state.currentSource] ? ` · ${sourceLabels[state.currentSource]}` : '');
   $('status').className = 'status ' + state.phase;
   $('action').textContent = state.lastAction;
   $('count').textContent = (state.phase === 'idle' ? (all ? Object.values(state.lastResults).reduce((sum, r) => sum + (r?.count || 0), 0) : saved?.count || 0) : state.count).toLocaleString();
-  $('start').disabled = busy; $('check-registered').disabled = busy; $('stop').disabled = !busy && !state.nextRunAt;
-  $('resume').disabled = busy || !saved?.resumable;
-  $('browser').disabled = !busy || state.currentSource === 'registered';
+  $('start').disabled = busy || stageWaiting; $('check-registered').disabled = busy || stageWaiting; $('stop').disabled = !busy && !stageWaiting && !state.nextRunAt;
+  $('resume').disabled = busy || stageWaiting || !saved?.resumable;
+  $('browser').disabled = !busy || stageWaiting || state.currentSource === 'registered';
   const check = state.registered?.lastRun;
   const note = $('registered-summary');
   note.hidden = !check;
   if (check) note.textContent = `최근 등록 링크 점검 · 가격 변경 ${check.changed || 0} · 동일 ${check.confirmed || 0} · 옵션 표시가만 확인 ${check.offerVerified || 0} · 건너뜀 ${check.skipped || 0} · 오류 ${check.errors || 0}`;
+  // Fresh stage notes: shared Coupang access cooldown and a connected server without rocketfresh_v1.
+  const freshNote = $('fresh-note'), cooldown = state.fresh?.cooldown, cooldownUntil = cooldown?.until;
+  const unsupported = freshEnabled(config) && config.uploadEnabled !== false && state.server.configured && state.server.lastPollAt && !state.server.freshSupported;
+  freshNote.textContent = cooldown?.manual === true ? '쿠팡 접근 제한 수동 보류 · 담당자가 해제할 때까지 로켓프레시·등록 상품 점검에 접속하지 않습니다.'
+    : cooldownUntil && Date.parse(cooldownUntil) > Date.now() ? `쿠팡 접근 제한 대기 · ${stamp(cooldownUntil)}까지 로켓프레시·등록 상품 점검에 접속하지 않습니다.`
+    : unsupported ? '연결된 서버가 로켓프레시 수신(rocketfresh_v1)을 지원하지 않아 5단계는 건너뜁니다. 1~4단계는 그대로 진행합니다.' : '';
+  freshNote.hidden = !freshNote.textContent;
   $('activity').classList.toggle('active', busy);
   $('saved').textContent = all ? Object.entries(state.lastResults).map(([key, r]) => `${sourceLabels[key]} ${r.count.toLocaleString()}`).join(' · ') || '기록 없음'
     : saved ? `${time(saved.updatedAt)} · ${saved.complete ? '전체 수집' : '부분 결과'} ${saved.count.toLocaleString()}개` : '이 목록의 기록이 없습니다';
   $('folder').textContent = state.outputDir; $('folder').title = state.outputDir;
   $('error').hidden = !state.error; $('error').textContent = state.error || '';
-  renderServer(state.server, config);
+  renderServer(state.server, config, busy || stageWaiting);
+  $('server-required').hidden = !((all || config.checkRegisteredPrices === true) && config.uploadEnabled !== false && !state.server.configured);
   const log = $('logs');
   if (state.logs.length) {
     log.replaceChildren(...state.logs.map(entry => { const p = document.createElement('p'), t = document.createElement('time'); t.textContent = time(entry.at); p.append(t, document.createTextNode(entry.message)); return p; }));
@@ -90,6 +148,7 @@ function action(fn) {
 document.querySelectorAll('[data-source]').forEach(button => button.addEventListener('click', () => action(() => window.collector.settings({ sourceKey: button.dataset.source }))));
 $('all').addEventListener('change', () => action(() => window.collector.settings({ sourceKey: $('all').checked ? 'all' : 'returns' })));
 for (const id of ['repeat', 'interval', 'pause']) $(id).addEventListener('change', () => action(() => window.collector.settings({ repeat: $('repeat').checked, intervalMinutes: Number($('interval').value), pauseMs: Number($('pause').value) })));
+$('server-enabled').addEventListener('change', () => action(async () => { await window.collector.settings({ uploadEnabled: $('server-enabled').checked }); toast($('server-enabled').checked ? '서버 자동 저장을 켰습니다.' : '서버 자동 저장을 껐습니다. 내 PC에만 저장합니다.'); }));
 $('autorun').addEventListener('change', () => action(() => window.collector.settings({ autoRun: $('autorun').checked })));
 for (const id of ['server-url', 'server-token', 'server-agent']) $(id).addEventListener('input', () => { serverFormDirty = true; });
 $('server-form').addEventListener('submit', event => {
@@ -103,6 +162,7 @@ $('server-flush').addEventListener('click', () => action(async () => { const nex
 $('start').addEventListener('click', () => action(() => window.collector.start(false)));
 $('resume').addEventListener('click', () => action(() => window.collector.start(true)));
 $('check-registered-prices').addEventListener('change', () => action(() => window.collector.settings({ checkRegisteredPrices: $('check-registered-prices').checked })));
+$('collect-rocketfresh').addEventListener('change', () => action(() => window.collector.settings({ collectRocketFresh: $('collect-rocketfresh').checked })));
 $('check-registered').addEventListener('click', () => action(async () => { if (!state?.server.configured) toast('점검 결과는 내 PC에 저장합니다. 서버 반영은 전용 수신 기능이 연결된 경우에만 가능합니다.'); await window.collector.checkRegistered(); }));
 $('stop').addEventListener('click', () => action(() => window.collector.stop()));
 $('choose').addEventListener('click', () => action(() => window.collector.selectFolder()));

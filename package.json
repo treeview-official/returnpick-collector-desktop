@@ -1,8 +1,8 @@
 {
   "name": "returnpick-collector-desktop",
-  "version": "1.4.3",
+  "version": "1.5.2",
   "private": true,
-  "description": "반품마켓·골드박스·판매자특가 전체 탭 수집 전용 Windows 앱",
+  "description": "반품마켓·골드박스·판매자특가 전체 탭·로켓프레시 수집 전용 Windows 앱",
   "author": "ReturnPick",
   "license": "UNLICENSED",
   "type": "module",
