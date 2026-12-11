@@ -49,11 +49,11 @@ function rp_partner_tick($config, $resume = false, $transport = null, $now = nul
         $totals = rp_partner_sync($config, array('dryRun'=>true));
         if (!empty($old) && ($old['state'] ?? '') === 'blocked' && !$resume) {
             $state = 'blocked';
-        } elseif (in_array($reason, array('ok','max_calls_reached'), true) && $totals['status'] === 'ok') {
+        } elseif (in_array($reason, array('ok','max_calls_reached','url_convert_failed'), true) && $totals['status'] === 'ok') {
             $state = $totals['pendingUrls'] ? 'pending' : 'idle';
         } elseif (in_array($reason,array('awaiting_pc','pc_offline'),true)) {
             $state = $reason;
-        } elseif (in_array($reason, array('api_cooldown','hourly_budget_exhausted','url_convert_failed','api_http_error_429'), true)) {
+        } elseif (in_array($reason, array('api_cooldown','hourly_budget_exhausted','api_http_error_429'), true)) {
             $state = 'cooldown';
         } elseif (in_array($reason, array('api_rejected','api_http_error_401','api_http_error_403','invalid_api_response','response_original_mismatch'), true)) {
             $state = 'blocked';

@@ -33,13 +33,13 @@ export function validServerUrl(value) {
 }
 
 export class ServerSync extends EventEmitter {
-  constructor({ profile, getServer, log = () => {}, fetchImpl = globalThis.fetch, now = Date.now, timeoutMs = 90000,
+  constructor({ profile, getServer, linkQueue=null, log = () => {}, fetchImpl = globalThis.fetch, now = Date.now, timeoutMs = 90000,
     sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), tickMs = 250 }) {
     super();
     this.outboxDir = path.join(profile, 'outbox');
     this.rejectedDir = path.join(this.outboxDir, 'rejected');
     fs.mkdirSync(this.outboxDir, { recursive: true });
-    this.getServer = getServer; this.log = log; this.fetch = fetchImpl; this.now = now; this.timeoutMs = timeoutMs;
+    this.linkQueue=linkQueue; this.getServer = getServer; this.log = log; this.fetch = fetchImpl; this.now = now; this.timeoutMs = timeoutMs;
     this.sleep = sleep; this.tickMs = tickMs;
     this.failures = 0; this.nextAttemptAt = 0;
     this.pendingReceipt = null; this.flushing = null;
@@ -54,7 +54,7 @@ export class ServerSync extends EventEmitter {
     try { return fs.readdirSync(this.outboxDir).filter(name => name.endsWith('.json.gz')).sort(); } catch { return []; }
   }
   status() {
-    return { configured: this.configured(), outbox: this.pending().length, awaitingDb: !!this.pendingReceipt, failures: this.failures,
+    return { preflight:this.linkQueue?.status, configured: this.configured(), outbox: this.pending().length, awaitingDb: !!this.pendingReceipt, failures: this.failures,
       nextAttemptAt: this.nextAttemptAt || null, lastUploadAt: this.lastUploadAt, lastUploadError: this.lastUploadError,
       lastPollAt: this.lastPollAt, lastPollError: this.lastPollError,
       partnerLinks: this.configured() && this.partnerPeer === targetId(this.getServer()) && this.peerUntil > this.now() ? this.partnerLinks : null };
@@ -105,11 +105,11 @@ export class ServerSync extends EventEmitter {
     return !verified || (verified[1] === targetId(this.getServer()) && this.capabilities.includes(PRICE_CHECK));
   }
 
-  async request(file, query, body, gzip = false) {
+  async request(file, query, body, gzip = false, proof=null) {
     const server = this.getServer();
     const response = await this.fetch(endpoint(server.serverUrl, file, query), {
       method: 'POST', redirect: 'error',
-      headers: { 'Authorization': `Bearer ${server.token}`, 'X-RP-Token': server.token, 'Content-Type': 'application/json',
+      headers: { ...(proof?{'X-RP-Worker':proof}:{}), 'Authorization': `Bearer ${server.token}`, 'X-RP-Token': server.token, 'Content-Type': 'application/json',
         ...(gzip ? { 'Content-Encoding': 'gzip' } : {}), 'User-Agent': 'ReturnPick-Collector' },
       body, signal: AbortSignal.timeout(this.timeoutMs),
     });
@@ -130,11 +130,12 @@ export class ServerSync extends EventEmitter {
   flush(force = false) {
     if (this.flushing) return this.flushing;
     if (!this.configured() || (!force && this.now() < this.nextAttemptAt)) return Promise.resolve(this.status());
-    this.flushing = this.drain().catch(error => { this.lastUploadError = error.message; this.nextAttemptAt = this.now() + 60000; })
+    this.flushing = this.drain(force).catch(error => { this.lastUploadError = error.message; this.nextAttemptAt = this.now() + 60000; })
       .finally(() => { this.flushing = null; this.changed(); }).then(() => this.status());
     return this.flushing;
   }
-  async drain() {
+  async drain(force) {
+      this.linkQueue?.wake(this,force);
       for (const name of this.pending()) {
         const file = path.join(this.outboxDir, name);
         // Never send a price-only check to an old full-row ingest endpoint, including after restart.
@@ -142,7 +143,17 @@ export class ServerSync extends EventEmitter {
         const verified = name.includes('.verified-');
         const fresh = name.includes('.fresh-');
         try {
-          const payload=fs.readFileSync(file);
+          let payload=fs.readFileSync(file);
+          const linked = !verified && this.linkQueue ? await this.linkQueue.load(this,file,payload) : null;
+          if (linked) {
+            if (!linked.payload) {
+              this.linkQueue.finish(file,linked);
+              this.remember(name,'held',{held:linked.held,note:linked.note});
+              this.failures=0; this.nextAttemptAt=0; this.lastUploadError=null;
+              continue;
+            }
+            payload=linked.payload;
+          }
           const id=createHash('sha256').update(payload).digest('hex');
           let result;
           if (verified) {
@@ -151,7 +162,9 @@ export class ServerSync extends EventEmitter {
               throw Error('가격 점검 저장 확인을 기다리는 중입니다.');
           } else {
             if (this.pendingReceipt === id) result=await this.request('rp-ingest.php','receipt='+id,'{}');
-            if (!result || result.missing) result=await this.request('rp-ingest.php',fresh ? FRESH_QUERY : '',payload,true);
+            if (!result || result.missing) result=linked
+              ? await this.request('rp-preflight.php','action=ingest'+(fresh?'&'+FRESH_QUERY:''),payload,true,linked.proof)
+              : await this.request('rp-ingest.php',fresh ? FRESH_QUERY : '',payload,true);
           }
           if (result.pending) {
             // Our receipt: ask by receipt next time. Missing/foreign receipt: still only waiting, re-offer later (server dedups by hash).
@@ -165,21 +178,29 @@ export class ServerSync extends EventEmitter {
           const run = this.runOf(name, payload);
           // Fresh receipts must name the exact run, payload hash and kind explicitly (no defaults) and save at least one row.
           const freshOk = !fresh || (run.source === FRESH_SOURCE && result.runId === run.runId && result.receipt === id && result.kind === FRESH_KIND);
-          if (!result.ok || !freshOk || result.source !== run.source || (result.runId ?? run.runId) !== run.runId || (result.receipt ?? id) !== id ||
+          if ((linked && result.saved!==linked.pass) || !result.ok || !freshOk || result.source !== run.source || (result.runId ?? run.runId) !== run.runId || (result.receipt ?? id) !== id ||
               (result.kind ?? null) !== (verified ? PRICE_CHECK : fresh ? FRESH_KIND : null) || !Number.isSafeInteger(result.saved) || result.saved<(verified ? 0 : 1))
             throw Error('DB 저장 확인 응답을 기다리는 중입니다.');
           this.pendingReceipt=null;
-          this.remember(name, 'confirmed', { source: run.source, saved: result.saved, reviewed: verified ? result.reviewed : null });
-          fs.rmSync(file, { force: true });
+          if (linked) this.linkQueue.finish(file,linked);
+          else fs.rmSync(file, { force: true });
+          this.remember(name, 'confirmed', { ...(linked?{held:linked.held}:{}), source: run.source, saved: result.saved, reviewed: verified ? result.reviewed : null });
           this.failures = 0; this.nextAttemptAt = 0;
           this.lastUploadAt = new Date(this.now()).toISOString(); this.lastUploadError = null;
           this.log(`서버 DB 저장 확인 · ${result.source} ${Number(result.saved).toLocaleString()}개`);
-          if (!verified && this.status().partnerLinks) this.log('공개 목록에 반영된 새 옵션은 PC 딥링크 발급 대상입니다.');
+
         } catch (error) {
+          if (error.status===409 && error.message.includes('unverified option') && !verified && this.linkQueue) {
+            // No receipt exists and the server revoked a cached mapping between check and submit.
+            this.pendingReceipt=null;
+            for(const suffix of ['.links','.links.ready','.links.rest']) fs.rmSync(file+suffix,{force:true});
+          }
           if ([400,413,422].includes(error.status)) {
             this.pendingReceipt = null;
             fs.mkdirSync(this.rejectedDir, { recursive: true });
             fs.renameSync(file, path.join(this.rejectedDir, name));
+            for(const ext of ['.links','.links.rest','.links.ready']) if(fs.existsSync(file+ext))
+              fs.renameSync(file+ext,path.join(this.rejectedDir,name+ext));
             this.remember(name, 'rejected', { error: error.message });
             this.lastUploadError = `서버가 거부해 보류함: ${error.message}`;
             this.log(this.lastUploadError);
@@ -216,10 +237,10 @@ export class ServerSync extends EventEmitter {
       const sum = key => names.reduce((total, name) => { const n = this.receipts.get(name)?.[key];
         return Number.isSafeInteger(n) ? (total ?? 0) + n : total; }, null);
       const done = status => ({ status, total: names.length, confirmed: count('confirmed'), rejected: count('rejected'),
-        saved: sum('saved'), reviewed: sum('reviewed'), ...progress(), error: status === 'confirmed' ? null : names.map(name => this.receipts.get(name)?.error).find(Boolean) ?? this.lastUploadError });
+        ...(sum('held')?{held:sum('held')}:{}), saved: sum('saved'), reviewed: sum('reviewed'), ...progress(), error: status === 'confirmed' ? null : names.map(name => this.receipts.get(name)?.error).find(Boolean) ?? this.lastUploadError });
       if (!names.length || count('unknown')) return done('unconfirmed');
       if (count('rejected')) return done('rejected');
-      if (!waiting.length) return done('confirmed');
+      if (!waiting.length) return done(count('held')?'held':'confirmed');
       if (shouldStop()) return done('stopped');
       if (!this.configured()) return done('unconfigured');
       // Only start a flush that can send one of these files; otherwise just tick (an instant no-op flush must not spin).

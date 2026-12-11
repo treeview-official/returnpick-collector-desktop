@@ -50,6 +50,12 @@ function renderServer(server, config, locked) {
     }
   } else if (config.serverUrl && !server.tokenSet) text = '업로드 토큰을 입력해주세요';
   status.textContent = text; status.className = tone; status.title = text;
+  const pipeline=$('preflight-status'), p=server.preflight?.progress;
+  if(pipeline) {
+    pipeline.hidden=!enabled;
+    pipeline.textContent='수집 → PC 딥링크 검증 → 업로드 · PC 재시도 대기 '+(server.preflight?.waiting||0)+'개'+
+      (p?' | '+sourceLabels[p.source]+' '+p.total+'개 중 재사용 '+p.reuse+'개 · 신규 발급 '+p.issued+'개 · 미통과 '+p.held+'개 '+p.note:'');
+  }
   const links = server.partnerLinks;
   $('db-keys-notice').hidden=server.partnerKeysSet;
   const states = {idle:'대기 항목 없음',pending:'발급 대기',awaiting_pc:'PC 발급·결과 반영 대기',pc_offline:'발급 PC 연결 대기',cooldown:'호출 제한 대기',blocked:'API 응답 확인 필요',unavailable:'작업 확인 필요',offline:'작업 응답 없음'};
@@ -60,7 +66,7 @@ function renderServer(server, config, locked) {
     const counts = [ ['ready','사용 중'], ['pending','대기'], ['review','검증 보류'] ]
       .filter(([key]) => Number.isSafeInteger(links[key]))
       .map(([key,label]) => `${label} ${links[key].toLocaleString()}개`);
-    partner.textContent = ['PC 딥링크 · '+states[links.state], ...counts].join(' · ');
+    partner.textContent = ['기존 운영 목록 · '+states[links.state], ...counts].join(' · ');
   }
   $('save-target').textContent = enabled && server.configured ? '내 PC + 서버 DB에 저장' : '내 PC에 저장';
   if (!serverFormDirty) {
@@ -158,7 +164,7 @@ $('server-form').addEventListener('submit', event => {
   action(async () => { await window.collector.settings(value); serverFormDirty = false; $('server-token').value = ''; render(await window.collector.state()); toast('서버 설정을 저장했습니다.'); });
 });
 $('server-test').addEventListener('click', () => action(async () => { const next = await window.collector.testServer(); render(next); toast(next.server.lastPollError ? '연결 실패: ' + next.server.lastPollError : '서버 연결 정상'); }));
-$('server-flush').addEventListener('click', () => action(async () => { const next = await window.collector.flushOutbox(); render(next); toast(next.server.outbox ? `아직 ${next.server.outbox}건 대기 중` : '대기 중인 업로드가 없습니다.'); }));
+$('server-flush').addEventListener('click', () => action(async () => { const next = await window.collector.flushOutbox(); render(next); toast(next.server.outbox ? `아직 ${next.server.outbox}건 대기 중` : next.server.preflight?.waiting ? '딥링크 확인 대기 '+next.server.preflight.waiting+'개 · PC 보관 중' : '대기 중인 업로드가 없습니다.'); }));
 $('start').addEventListener('click', () => action(() => window.collector.start(false)));
 $('resume').addEventListener('click', () => action(() => window.collector.start(true)));
 $('check-registered-prices').addEventListener('change', () => action(() => window.collector.settings({ checkRegisteredPrices: $('check-registered-prices').checked })));

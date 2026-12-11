@@ -71,7 +71,96 @@ function rp_partner_catalogue($file) {
 function rp_partner_cache_valid($cache) {
     return is_array($cache) && ($cache['version'] ?? null) === 1 && isset($cache['links']) && is_array($cache['links']);
 }
+// Rocket Fresh (optional market). Kept out of rp_partner_catalogue() so partner sync, its completeness gate and its
+// API quota are unchanged. A verified Fresh row can use its own or its original market’s preissued link.
+function rp_fresh_id_valid($id) {
+    return is_string($id) && preg_match('/^rocketfresh:[1-9][0-9]{0,24}:[1-9][0-9]{0,24}:[1-9][0-9]{0,24}$/D', $id) === 1;
+}
+function rp_public_id_valid($id) {
+    return rp_partner_id_valid($id) || rp_fresh_id_valid($id);
+}
+function rp_fresh_badge_valid($url) {
+    if (!is_string($url) || preg_match('/[\x00-\x20\x7F\\\\]/', $url)) return false;
+    $parts = parse_url($url);
+    return is_array($parts) && ($parts['scheme'] ?? '') === 'https' && !isset($parts['user']) &&
+        !isset($parts['pass']) && !isset($parts['port']) && !isset($parts['query']) && !isset($parts['fragment']) &&
+        preg_match('/^(?:image|t|thumbnail[0-9]*|static)\.coupangcdn\.com$/D', strtolower($parts['host'] ?? '')) === 1 &&
+        preg_match('#^/image/coupang/rds/logo/(?:mdpi|hdpi|xhdpi|xxhdpi)/logo_fresh_medium\.png$#D', $parts['path'] ?? '') === 1;
+}
+// Exact option URL only: /vp/products/<pid>?itemId=<iid>&vendorItemId=<vid> plus the listing's own sourceType tags.
+function rp_fresh_option_url($row, $triple) {
+    $raw = $row['originalUrl'] ?? null;
+    if (!is_string($raw) || $raw === '' || strlen($raw) > 2048 || preg_match('/[\x00-\x20\x7F\\\\]/', $raw) ||
+        preg_match('/%(?:0[0-9a-f]|1[0-9a-f]|7f)/i', $raw)) return null;
+    $parts = parse_url($raw);
+    if (!is_array($parts) || ($parts['scheme'] ?? '') !== 'https' || ($parts['host'] ?? '') !== 'www.coupang.com' ||
+        isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment']) ||
+        ($parts['path'] ?? '') !== '/vp/products/' . $triple[0] || !isset($parts['query'])) return null;
+    $seen = array();
+    foreach (explode('&', $parts['query']) as $pair) {
+        $item = explode('=', $pair, 2);
+        $key = $item[0];
+        if (isset($seen[$key]) || !in_array($key, array('itemId', 'vendorItemId', 'sourceType', 'subSourceType'), true) ||
+            !isset($item[1]) || preg_match('/^[A-Za-z0-9_.-]{1,100}$/D', $item[1]) !== 1) return null;
+        $seen[$key] = $item[1];
+    }
+    if (($seen['itemId'] ?? null) !== $triple[1] || ($seen['vendorItemId'] ?? null) !== $triple[2]) return null;
+    return $raw;
+}
+function rp_fresh_row_valid($row, $id) {
+    if (!is_array($row) || ($row['id'] ?? null) !== $id || ($row['sourceKey'] ?? null) !== 'rocketfresh') return false;
+    $triple = array_slice(explode(':', $id), 1);
+    if (array((string) ($row['productId'] ?? ''), (string) ($row['itemId'] ?? ''), (string) ($row['vendorItemId'] ?? '')) !== $triple) return false;
+    $market = $row['freshOriginMarket'] ?? null;
+    if (!in_array($market, array('rocketfresh', 'goldbox', 'specials'), true) ||
+        ($row['freshOriginId'] ?? null) !== $market . ':' . implode(':', $triple) ||
+        ($row['freshOrigin'] ?? null) !== ($market === 'rocketfresh' ? 'category' : 'badge') ||
+        ($row['priceBasis'] ?? null) !== 'listed' || !empty($row['soldOut'])) return false;
+    $evidence = $row['freshEvidence'] ?? null;
+    if (!is_array($evidence) || ($evidence['priceKind'] ?? null) !== 'ordinary') return false;
+    if (($evidence['kind'] ?? null) === 'delivery-badge') {
+        $badge = $evidence['badgeUrl'] ?? null;
+        $types = is_array($row['deliveryTypes'] ?? null) ? $row['deliveryTypes'] : array();
+        $label = false;
+        foreach ($types as $type) if (is_string($type) && preg_match('/^(?:로켓\s?)?프레(?:시|쉬)$/uD', trim($type))) $label = true;
+        if (!$label) return false;
+        // Text-only evidence (visible official badge text) is valid only for dedicated category rows.
+        if ($badge === null) {
+            if ($market !== 'rocketfresh' || ($evidence['source'] ?? null) !== 'text' ||
+                (($row['deliveryBadgeUrl'] ?? null) !== null && !rp_fresh_badge_valid($row['deliveryBadgeUrl']))) return false;
+        } elseif (!rp_fresh_badge_valid($badge)) return false;
+    } elseif (($evidence['kind'] ?? null) !== 'delivery-badge-id' || $market !== 'specials' || ($evidence['badgeId'] ?? null) !== 'ROCKET_FRESH') {
+        return false;
+    }
+    return rp_fresh_option_url($row, $triple) !== null;
+}
+// Returns the published Fresh row (or null). Throws RuntimeException when the catalogue cannot be read.
+function rp_fresh_product($id, $catalogueFile) {
+    if (!rp_fresh_id_valid($id)) return null;
+    $data = rp_partner_json($catalogueFile);
+    $block = $data['rocketfresh'] ?? null;
+    if (!is_array($block) || !isset($block['products']) || !is_array($block['products'])) return null;
+    foreach ($block['products'] as $row) {
+        if (is_array($row) && ($row['id'] ?? null) === $id) return rp_fresh_row_valid($row, $id) ? $row : null;
+    }
+    return null;
+}
+function rp_fresh_target($id, $catalogueFile, $cacheFile = null) {
+    if (!rp_fresh_id_valid($id)) return array('status' => 400, 'url' => null);
+    try { $row = rp_fresh_product($id, $catalogueFile); }
+    catch (Throwable $error) { return array('status' => 503, 'url' => null); }
+    if ($row === null) return array('status' => 404, 'url' => null);
+    $source = rp_fresh_option_url($row, array_slice(explode(':', $id), 1));
+    try { $cache = rp_partner_json($cacheFile, true); }
+    catch (Throwable $error) { $cache = null; }
+    foreach (array_unique(array($id, $row['freshOriginId'])) as $key) {
+        $target = rp_ready_url($cache,$key,$source);
+        if ($target !== null) return array('status'=>302,'url'=>$target);
+    }
+    return array('status'=>302,'url'=>$source);
+}
 function rp_partner_target($id, $catalogueFile, $cacheFile) {
+    if (rp_fresh_id_valid($id)) return rp_fresh_target($id, $catalogueFile, $cacheFile);
     if (!rp_partner_id_valid($id)) return array('status' => 400, 'url' => null);
     try { $catalogue = rp_partner_catalogue($catalogueFile); }
     catch (Throwable $error) { return array('status' => 503, 'url' => null); }
@@ -79,11 +168,16 @@ function rp_partner_target($id, $catalogueFile, $cacheFile) {
     if (!$source) return array('status' => 404, 'url' => null);
     try { $cache = rp_partner_json($cacheFile, true); }
     catch (Throwable $error) { $cache = null; }
-    $record = rp_partner_cache_valid($cache) ? ($cache['links'][$id] ?? null) : null;
-    if (is_array($record) && ($record['status'] ?? '') === 'ready' &&
-        ($record['sourceHash'] ?? '') === hash('sha256', $source) &&
-        rp_valid_partner_short_url($record['shortenUrl'] ?? null)) return array('status' => 302, 'url' => $record['shortenUrl']);
-    return array('status' => 302, 'url' => $source);
+    return array('status'=>302,'url'=>rp_ready_url($cache,$id,$source) ?? $source);
+}
+function rp_ready_url($cache,$id,$source) {
+    if (!rp_partner_cache_valid($cache) || !$source) return null;
+    $hash = hash('sha256',$source);
+    $record = $cache['links'][$id] ?? null;
+    if (($record['sourceHash'] ?? '') !== $hash) $record = $cache['preissued'][$id][$hash] ?? null;
+    if (($record['status'] ?? '') !== 'ready' || ($record['sourceHash'] ?? '') !== $hash ||
+        !rp_valid_partner_short_url($record['shortenUrl'] ?? null)) return null;
+    return $record['shortenUrl'];
 }
 function rp_partner_offer_tokens($url) {
     $source = rp_clean_coupang_url($url);
@@ -91,6 +185,7 @@ function rp_partner_offer_tokens($url) {
     $parts = parse_url($source);
     $result = array('host' => $parts['host'], 'path' => $parts['path'] ?? '/');
     if (preg_match('~/vp/products/([0-9]+)(?:/|$)~D', $result['path'], $match)) $result['productId'] = $match[1];
+    if ($result['host']==='trip.coupang.com' && preg_match('~^/tp/products/([0-9]+)$~D',$result['path'],$trip)) $result['productId']=$trip[1];
     foreach (explode('&', $parts['query'] ?? '') as $pair) {
         $item = explode('=', $pair, 2);
         $key = urldecode($item[0]);
@@ -142,6 +237,7 @@ function rp_partner_landing_check($source, $landing) {
     if (!$before || !$after) return 'invalid_landing';
     if (($before['landingType'] ?? '') === 'USED_DETAIL' &&
         (!isset($before['productId'], $before['itemId'], $before['vendorItemId']))) return 'incomplete_source_selection';
+    if ($before['host']==='trip.coupang.com' && ($before['host']!==$after['host'] || $before['path']!==$after['path'])) return 'selection_mismatch';
     if (isset($before['productId'])) {
         if (($after['productId'] ?? null) !== $before['productId']) return 'selection_mismatch';
     } elseif ($before['host'] !== $after['host'] || $before['path'] !== $after['path']) return 'selection_mismatch';

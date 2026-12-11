@@ -38,13 +38,52 @@ function receipt($id) {
     if (is_file("$queue/$id.done")) {
         $result=json_decode(file_get_contents("$queue/$id.done"),true);
         if (empty($result['ok'])) denied(422,'invalid collection');
+        if (isset($result['kind']) && $result['kind']===FRESH_KIND) header('X-RP-Receipt: '.$id);
         reply(200,$result);
     }
     if (is_file("$queue/$id.gz")) reply(202,array('ok'=>false,'pending'=>true,'receipt'=>$id));
+    if (is_file("$queue/$id.fresh.gz")) fresh_pending($id);
 }
 
 function price_worker_ready() {
     global $queue;
     $last=@filemtime("$queue/price-worker.ready");
     return $last && time()-$last < 300;
+}
+
+// Rocket Fresh (rocketfresh_v1). Capability protocol: a runner able to store Fresh batches sends
+// "X-RP-Fresh: rocketfresh_v1" on every worker.php request; that refreshes fresh-worker.ready. Only then
+// does rp-agent.php advertise the kind and rp-ingest.php?market=rocketfresh accept new batches, and only such a
+// worker is ever handed (or may acknowledge) a <sha>.fresh.gz file. Old workers keep seeing the old queue.
+const FRESH_SOURCE = 'rocketfresh';
+const FRESH_KIND = 'rocketfresh_v1';
+const FRESH_URL = 'https://www.coupang.com/np/categories/393760';
+const FRESH_MAX_GZIP = 2097152;
+const FRESH_MAX_JSON = 16777216;
+const FRESH_MAX_ROWS = 500;
+function fresh_worker_ready() {
+    global $queue;
+    $last=@filemtime("$queue/fresh-worker.ready");
+    return $last && time()-$last < 300;
+}
+function fresh_pending($id) {
+    header('X-RP-Receipt: '.$id);
+    reply(202,array('ok'=>false,'pending'=>true,'receipt'=>$id,'kind'=>FRESH_KIND));
+}
+// Envelope check only (the runner does the full row validation). Returns array(runId,count) or null.
+function fresh_envelope($raw) {
+    $json=@gzdecode($raw,FRESH_MAX_JSON);
+    if (!is_string($json) || $json==='') return null;
+    $env=json_decode($json,true);
+    if (!is_array($env) || !isset($env['source'],$env['data']) || $env['source']!==FRESH_SOURCE || !is_array($env['data'])) return null;
+    $d=$env['data'];
+    foreach (array('sourceKey'=>FRESH_SOURCE,'kind'=>FRESH_KIND,'sourceUrl'=>FRESH_URL,'status'=>'partial') as $k=>$v)
+        if (!isset($d[$k]) || $d[$k]!==$v) return null;
+    if (!array_key_exists('collectionComplete',$d) || $d['collectionComplete']!==false || isset($d['checkKind']) || isset($d['origin'])) return null;
+    $run=isset($d['runId']) ? $d['runId'] : null;
+    if (!is_string($run) || !preg_match('/^[A-Za-z0-9_-]{1,128}$/D',$run)) return null;
+    $n=isset($d['productCount']) ? $d['productCount'] : null;
+    if (!is_int($n) || $n<1 || $n>FRESH_MAX_ROWS || !isset($d['products']) || !is_array($d['products']) ||
+        count($d['products'])!==$n || array_keys($d['products'])!==range(0,$n-1)) return null;
+    return array('runId'=>$run,'count'=>$n);
 }

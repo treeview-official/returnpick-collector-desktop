@@ -7,6 +7,7 @@ import * as returns from './engine/browser.mjs';
 import * as goldbox from './engine/goldbox.mjs';
 import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
+import { LinkQueue } from './link-queue.mjs';
 import { ServerSync } from './sync.mjs';
 import { runPartnerWork, validKeys,partnerRelay } from './partner-worker.mjs';
 import { DbLinkBatch } from './db-link-batch.mjs';
@@ -130,7 +131,7 @@ export class Collector extends EventEmitter {
     }
     try { this.state.registered = registeredStatus(profile); } catch { this.state.registered = { cooldown: null, lastRun: null }; }
     this.refreshFreshStatus();
-    this.sync = new ServerSync({ profile, log: message => this.log(message),
+    this.sync = new ServerSync({ profile, linkQueue:new LinkQueue(profile,()=>this.partnerKeys,()=>this.stopRequested && !!this.running), log: message => this.log(message),
       getServer: () => ({ serverUrl: this.config.serverUrl, token: this.token, agent: this.config.agent, enabled: this.config.uploadEnabled }) });
     this.sync.on('change', () => this.publish());
     this.timer = setInterval(() => { this.schedule(); this.sync.flush(); }, 10000);
@@ -465,16 +466,25 @@ export class Collector extends EventEmitter {
       });
     } catch { return this.blockStage(market, '전송 상태를 확인할 수 없습니다. 대기열과 로컬 결과를 확인해주세요.'); }
     if (this.stopRequested || receipt.status === 'stopped') return stopped();
+    if (receipt.held) {
+      outcome.partial = true;
+      this.state.linkPartial=true;
+      if (receipt.status==='held') {
+        this.setStage(market,'local',`딥링크 확인 대기 ${receipt.held}개 · PC에만 보관 중`);
+        return true;
+      }
+    }
     if (receipt.status !== 'confirmed') {
       const messages = { rejected: '서버가 결과를 거부했습니다. 보류 파일과 로컬 결과를 확인해주세요.', unconfigured: '서버 설정이 없어 DB 저장을 확인하지 못했습니다.', unconfirmed: '이 파일의 DB 저장을 확인하지 못했습니다. 로컬 결과와 대기열을 확인해주세요.' };
       return this.blockStage(market, messages[receipt.status] || '해당 결과의 서버 저장 확인이 없습니다.');
     }
     const saved = Number.isSafeInteger(receipt.saved) ? ` · 서버 반영 ${receipt.saved}건` : '';
     const reviewed = Number.isSafeInteger(receipt.reviewed) ? ` · 검토 ${receipt.reviewed}건` : '';
-    this.setStage(market, 'confirmed', `해당 단계 ${files.length}개 파일 DB 처리 확인${reviewed}${saved}`);
+    this.setStage(market, 'confirmed', `해당 단계 ${files.length}개 파일 DB 처리 확인${reviewed}${saved}${receipt.held?' · PC 보류 '+receipt.held+'개':''}`);
     return true;
   }
   async cycle(sources, resume, { fresh = false } = {}) {
+    this.state.linkPartial=false;
     const results = []; let total = 0, partial = false, market = sources[0] ?? FRESH;
     try {
       for (const source of sources) {
@@ -504,7 +514,7 @@ export class Collector extends EventEmitter {
         else { partial = true; results.push(`${LABELS[FRESH]} ${freshResult.status === 'skipped' ? '건너뜀(서버 미지원)' : '접근 제한 대기'}`); }
       }
       if (this.stopRequested) return;
-      this.state.count = total; this.state.phase = partial ? 'partial' : 'complete';
+      partial ||= !!this.state.linkPartial; this.state.count = total; this.state.phase = partial ? 'partial' : 'complete';
       this.state.lastAction = `이번 회차 ${partial ? '부분 완료' : '완료'} · 목록 ${total.toLocaleString()}개` + (registered ? ` · 기존 상품 점검 ${registered.checked}개` : '') +
         (freshResult ? ` · ${LABELS[FRESH]} ${freshResult.status === 'done' ? `${freshResult.count}개` : freshResult.status === 'skipped' ? '건너뜀(서버 미지원)' : '접근 제한 대기'}` : '');
       this.log(`${this.state.lastAction} (${results.join(' · ')})`);
@@ -676,7 +686,7 @@ export class Collector extends EventEmitter {
       const commands = await this.sync.poll({ phase: this.state.phase, source: this.state.currentSource || this.config.sourceKey, count: this.state.count,
         lastAction: this.state.lastAction, nextRunAt: this.state.nextRunAt ? new Date(this.state.nextRunAt).toISOString() : null,
         repeat: this.config.repeat, version: this.version });
-      if (!this.sync.lastPollError && validKeys(this.partnerKeys)) {
+      if (!this.sync.lastPollError && !this.sync.flushing && !this.sync.pending().length && !this.running && validKeys(this.partnerKeys)) {
         try {
           const note = await runPartnerWork({profile:this.profile,server:{serverUrl:this.config.serverUrl,token:this.token},keys:this.partnerKeys});
           if (note) this.log(note);

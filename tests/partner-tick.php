@@ -31,9 +31,9 @@ try {
         return array('status'=>200,'body'=>$response);
     };
     $now = time();
-    expect_value('cooldown',rp_partner_tick($config,false,$api,$now));
-    expect_value('cooldown',rp_partner_tick($config,false,$api,$now+10));
-    expect_value(1,$calls);
+    expect_value('pending',rp_partner_tick($config,false,$api,$now));
+    expect_value('idle',rp_partner_tick($config,false,$api,$now+10));
+    expect_value(2,$calls);
     expect_value('idle',rp_partner_tick($config,false,$api,$now+3601));
     $stats = rp_partner_json($dir . '/desktop-partner-state.json');
     expect_value(2,$stats['ready']);

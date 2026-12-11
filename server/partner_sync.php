@@ -315,7 +315,7 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
                     $cache['updatedAt'] = gmdate('c', $now);
                     rp_partner_atomic_json($file, $cache);
                 }
-                if (in_array($failure->httpStatus, array(401, 403, 429), true) || $failure->apiCode !== null) {
+                if (in_array($failure->httpStatus, array(401, 403, 429), true) || ($failure->apiCode !== null && $failure->getMessage() !== 'url_convert_failed') || $failure->retryAfter > 0) {
                     $rate['pausedUntil'] = $now + max(3600, min(86400, $failure->retryAfter));
                     rp_partner_atomic_json($rateFile, $rate);
                 }

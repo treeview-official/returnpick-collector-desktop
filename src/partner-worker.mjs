@@ -12,15 +12,19 @@ export function validKeys(keys) {
 }
 
 export async function issueOnPc(source, keys, fetcher = fetch, now = new Date()) {
-  const url = new URL(source);
-  if (!validKeys(keys) || url.protocol !== 'https:' || url.username || url.password || url.port ||
+  const sources = Array.isArray(source) ? source : [source];
+  if (!sources.length || sources.length>10) throw Error('한 번에 최대 10개를 발급할 수 있습니다.');
+  for (const item of sources) {
+    const url = new URL(item);
+    if (!validKeys(keys) || url.protocol !== 'https:' || url.username || url.password || url.port ||
       !['www.coupang.com','coupang.com','trip.coupang.com'].includes(url.hostname)) throw Error('발급할 쿠팡 주소를 확인해주세요.');
+  }
   const date = now.toISOString().slice(2,19).replace(/[-:]/g,'') + 'Z';
   const signature = mac(date+'POST'+apiPath, keys.secret);
   const response = await fetcher('https://api-gateway.coupang.com'+apiPath, {
     method:'POST', redirect:'error', signal:AbortSignal.timeout(20000),
     headers:{'Content-Type':'application/json',Authorization:`CEA algorithm=HmacSHA256, access-key=${keys.access}, signed-date=${date}, signature=${signature}`},
-    body:JSON.stringify({coupangUrls:[source]})
+    body:JSON.stringify({coupangUrls:sources})
   });
   const retryAfter = Math.min(86400, Math.max(0, Number(response.headers.get('retry-after')) || 0));
   const data = response.ok ? await response.json().catch(()=>null) : null;
@@ -28,11 +32,10 @@ export async function issueOnPc(source, keys, fetcher = fetch, now = new Date())
   if (data && (typeof data.rCode === 'string' || Number.isInteger(data.rCode))) {
     body.rCode = String(data.rCode).slice(0,12);
     if (String(data.rMessage).trim().toLowerCase() === 'url convert failed') body.rMessage = 'url convert failed';
-    if (Array.isArray(data.data) && data.data.length === 1) {
-      const row = data.data[0];
-      body.data = [Object.fromEntries(['originalUrl','shortenUrl','landingUrl'].filter(key =>
+    if (Array.isArray(data.data) && data.data.length === sources.length) {
+      body.data = data.data.map(row=>Object.fromEntries(['originalUrl','shortenUrl','landingUrl'].filter(key =>
         typeof row?.[key] === 'string' && row[key].length <= 8192 && ![keys.access,keys.secret].some(k => row[key].includes(k))
-      ).map(key => [key,row[key]]))];
+      ).map(key => [key,row[key]])));
     }
   }
   return {status:response.status, retryAfter, body};
