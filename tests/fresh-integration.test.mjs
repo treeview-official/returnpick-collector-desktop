@@ -235,7 +235,7 @@ test('capability lost during the run: rows stay local, stage skipped, nothing se
   } finally { cleanup(h); }
 });
 
-test('429 with a long Retry-After: rows go through the DB gate, then a >=24h shared cooldown and a local stop', async () => {
+test('429 with a long Retry-After: rows go through the DB gate, then a >=24h shared cooldown; the repeat stays booked', async () => {
   const h = harness({ config: { sourceKey: 'all', collectRocketFresh: true, repeat: true, intervalMinutes: 60 },
     script: () => ({ products: [row(1), row(2)], status: 'partial', stopReason: 'blocked_http_429', cooldown: { until: Date.now() + 24 * H, reason: 'blocked_http_429', status: 429, retryAfter: '172800' } }) });
   try {
@@ -244,7 +244,8 @@ test('429 with a long Retry-After: rows go through the DB gate, then a >=24h sha
     const before = Date.now();
     h.c.start(); await within(h.c.running, 3000, 'blocked');
     assert.ok(h.env.waits.some(names => names.some(n => n.includes('rocketfresh'))), 'partial rows waited for their own receipt');
-    assert.equal(h.c.state.phase, 'error'); assert.equal(h.c.state.nextRunAt, null, 'repeat stops locally');
+    assert.equal(h.c.state.phase, 'partial'); assert.equal(typeof h.c.state.nextRunAt, 'number', 'repeat stays booked; the shared cooldown keeps stages 4-5 away');
+    assert.equal(h.c.state.stageHistory.rocketfresh.status, 'blocked');
     const ledger = loadLedger(h.profile);
     assert.ok(ledger.cooldown.until >= before + 48 * H, 'Retry-After 48h honoured');
     assert.equal(ledger.marketCursor, 1); assert.deepEqual(ledger.lastRun, { checked: 4 });

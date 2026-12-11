@@ -63,7 +63,8 @@ function rp_partner_tick($config, $resume = false, $transport = null, $now = nul
         $summary = array('state'=>$state, 'reason'=>$reason, 'at'=>$now ?? time());
         if ($audit !== null) $summary['audit'] = $audit;
         if ($totals['status'] === 'ok') {
-            $summary += array('ready'=>$totals['ready'], 'pending'=>$totals['pendingUrls'], 'review'=>$totals['needsReview']);
+            $summary += array('ready'=>$totals['ready'], 'pending'=>$totals['pendingUrls'], 'review'=>$totals['needsReview'],
+                'deferred'=>$totals['deferredUrls'] ?? 0);
         }
         rp_partner_atomic_json($file, $summary);
         return $state;

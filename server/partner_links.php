@@ -59,11 +59,15 @@ function rp_partner_catalogue($file,$offerId=null) {
         if ($section === null) continue;
         if (!isset($section['products']) || !is_array($section['products'])) throw new RuntimeException('invalid_catalogue');
         if (count($section['products']) && empty($section['complete'])) $complete = false;
-        foreach ($section['products'] as $row) {
+        foreach ($section['products'] as $position => $row) {
             if (!is_array($row) || !rp_partner_id_valid($row['id'] ?? null)) throw new RuntimeException('invalid_catalogue_id');
             $url = rp_clean_coupang_url($row['originalUrl'] ?? null);
             if (isset($products[$row['id']]) && $products[$row['id']]['sourceUrl'] !== $url) throw new RuntimeException('duplicate_catalogue_id');
-            $products[$row['id']] = array('sourceUrl' => $url, 'source' => $source, 'title' => $row['title'] ?? '');
+            $products[$row['id']] = array('sourceUrl' => $url, 'source' => $source, 'title' => $row['title'] ?? '',
+                // Issue-order hints only (rp_partner_issue_order). Never used to build or approve a link.
+                'position' => is_int($position) ? $position : PHP_INT_MAX,
+                'observedAt' => is_string($row['observedAt'] ?? null) ? $row['observedAt'] : null,
+                'endsAt' => is_string($row['promotionEndAtEstimated'] ?? null) ? $row['promotionEndAtEstimated'] : null);
             if ($source==='returns' && ($offerId===null || $offerId===$row['id']))
                 $products[$row['id']]['offerCheck']=rp_return_evidence($row,$row['id'],time());
         }

@@ -62,6 +62,33 @@ export function freshAccessBlock(data, failure, now = Date.now()) {
   return { status, retryAfter: retryAfter == null ? null : String(retryAfter).slice(0, 100), reason, until, manual: until >= MANUAL_HOLD_UNTIL };
 }
 
+// List pages (stages 1-3). An HTTP 403/429 from a market's own list API pauses only that market, with a growing
+// hold (1, 2, 4, 8, 16, then 24 hours). A run that reaches the list without such an error clears it. The hold is
+// local and never bypasses anything: the market is simply not opened until the hold ends.
+export const LIST_HOLD_FILE = 'list-access.json';
+const LIST_HOLD_MAX_HOURS = 24;
+function listHoldFile(profile) { return path.join(profile, 'checkpoints', LIST_HOLD_FILE); }
+export function listAccessHold(profile, source, now = Date.now()) {
+  const entry = readJson(listHoldFile(profile), {})?.[source];
+  return entry && Number.isFinite(entry.until) && entry.until > now ? entry : null;
+}
+export function noteListAccess(profile, source, data, now = Date.now()) {
+  if (!SOURCES.includes(source) || !data) return null;
+  const file = listHoldFile(profile);
+  const all = readJson(file, {}) || {};
+  const blocked = data.stopReason === 'listing_http_error' &&
+    (data.errors || []).map(String).find(message => /HTTP (403|429)\b/.test(message));
+  if (blocked) {
+    const strikes = Math.min(10, (all[source]?.strikes || 0) + 1);
+    const hours = Math.min(LIST_HOLD_MAX_HOURS, 2 ** (strikes - 1));
+    all[source] = { until: now + hours * 3600000, strikes, hours, status: Number(blocked.match(/HTTP (\d{3})/)[1]), at: now };
+  } else if (all[source] && Number(data.productCount) > 0) delete all[source];
+  else return all[source] || null;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  writeJson(file, all);
+  return all[source] || null;
+}
+
 // Extends (never shortens) the cooldown kept in the stage-4 state file, preserving its other fields.
 export function recordSharedCooldown(profile, { until, status = null, reason = 'blocked', manual = false }, now = Date.now()) {
   const file = path.join(profile, EXPORT_FOLDER, 'state.json');
@@ -341,6 +368,11 @@ export class Collector extends EventEmitter {
       return { status: 'failed', count };
     }
     if (!await this.confirmStage(market, outcome)) return { status: this.stopRequested ? 'stopped' : 'failed', count };
+    if (outcome.errorAfterDelivery && outcome.accessBlocked) {
+      this.setStage(market, 'blocked', `${outcome.errorAfterDelivery} 수집한 ${count}개는 저장했고 다음 회차 예약은 유지합니다.`);
+      this.log(`${LABELS[FRESH]} 접근 제한 · ${outcome.errorAfterDelivery} 다음 회차 예약은 유지합니다.`);
+      return { status: 'done', count, partial: true, blocked: true };
+    }
     if (outcome.errorAfterDelivery) { this.failAfterStage(market, outcome.errorAfterDelivery); return { status: 'failed', count }; }
     return { status: 'done', count, partial: outcome.partial === true };
   }
@@ -490,6 +522,14 @@ export class Collector extends EventEmitter {
       for (const source of sources) {
         if (this.stopRequested) return;
         market = source; this.state.currentSource = source; this.state.stageUpload = null;
+        const hold = resume ? null : listAccessHold(this.profile, source);
+        if (hold) {
+          const until = new Date(hold.until).toISOString();
+          partial = true; results.push(`${LABELS[source]} 접근 제한 대기`);
+          this.setStage(source, 'skipped', `쿠팡 목록 접근 제한(HTTP ${hold.status}) 대기 중 · ${until}까지 이 목록에 접속하지 않습니다.`);
+          this.log(`${LABELS[source]} 건너뜀 · 목록 접근 제한 대기 ${until}까지`);
+          continue;
+        }
         this.state.phase = 'running'; this.state.count = 0; this.state.actions = 0;
         this.state.lastAction = `${LABELS[source]} 수집 준비`; this.publish();
         const outcome = await this.run(source, resume);
@@ -502,7 +542,8 @@ export class Collector extends EventEmitter {
       let registered = null;
       if (sources.length && !resume && this.config.checkRegisteredPrices === true && !this.stopRequested) {
         market = 'registered'; registered = await this.registeredStep('auto');
-        if (this.stopRequested || this.state.stageUpload?.status === 'blocked' || this.state.stageUpload?.status === 'stopped' || this.state.phase === 'error') { this.state.count = total; return; }
+        const held = registered?.blocked === true && this.state.stageUpload?.status === 'blocked' && this.state.phase !== 'error';
+        if (this.stopRequested || (this.state.stageUpload?.status === 'blocked' && !held) || this.state.stageUpload?.status === 'stopped' || this.state.phase === 'error') { this.state.count = total; return; }
         partial ||= !!(registered?.blocked || registered?.errors || registered?.cancelled);
       }
       let freshResult = null;
@@ -510,7 +551,7 @@ export class Collector extends EventEmitter {
         market = FRESH; freshResult = await this.freshStep(resume);
         const count = Number.isSafeInteger(freshResult?.count) ? freshResult.count : 0;
         if (this.stopRequested || !freshResult || ['failed', 'stopped'].includes(freshResult.status) || this.state.phase === 'error') { this.state.count = total + count; return; }
-        if (freshResult.status === 'done') { total += count; partial ||= freshResult.partial === true; results.push(`${LABELS[FRESH]} ${count}개`); }
+        if (freshResult.status === 'done') { total += count; partial ||= freshResult.partial === true; results.push(`${LABELS[FRESH]} ${count}개${freshResult.blocked ? '(접근 제한)' : ''}`); }
         else { partial = true; results.push(`${LABELS[FRESH]} ${freshResult.status === 'skipped' ? '건너뜀(서버 미지원)' : '접근 제한 대기'}`); }
       }
       if (this.stopRequested) return;
@@ -570,7 +611,17 @@ export class Collector extends EventEmitter {
       if (!await this.confirmStage('registered', outcome)) return summary;
       if (storageIssue) { this.blockStage('registered', '가격 점검 배치 일부의 저장 또는 전송 준비에 실패했습니다.'); return summary; }
       if (summary.blocked || (summary.errors && !verified && !summary.offerVerified)) {
-        this.failAfterStage('registered', summary.blocked ? `접근 제한으로 ${summary.cooldownUntil}까지 가격 점검을 쉽니다.` : '기존 상품 가격 점검을 마치지 못했습니다. 점검 기록을 확인해주세요.'); return summary;
+        const message = summary.blocked ? `접근 제한으로 ${summary.cooldownUntil}까지 가격 점검을 쉽니다.` : '기존 상품 가격 점검을 마치지 못했습니다. 점검 기록을 확인해주세요.';
+        if (summary.blocked) {
+          // The shared cooldown keeps stages 4-5 away from product pages; list stages 1-3 continue next round.
+          const next = this.state.nextRunAt;
+          this.setStage('registered', 'blocked', `${message} 다음 회차 예약은 유지합니다.`);
+          this.log(`기존 등록 상품 단계 접근 제한 · ${message} 다음 회차 예약은 유지합니다.`);
+          if (trigger === 'manual') { this.state.phase = 'partial'; this.state.lastAction = `등록 링크 가격 점검 · ${message}`; }
+          this.state.nextRunAt = next;
+          return summary;
+        }
+        this.failAfterStage('registered', message); return summary;
       }
       if (trigger === 'manual') {
         this.state.phase = summary.cancelled || summary.errors ? 'partial' : 'complete';
@@ -627,6 +678,10 @@ export class Collector extends EventEmitter {
           data.sourceKey = source;
           if (failure) { data.errors ||= []; data.errors.push(failure.message); }
           writeJson(checkpointFile, data);
+          try {
+            const hold = noteListAccess(this.profile, source, data);
+            if (hold && hold.at >= Date.now() - 5000) this.log(`${LABELS[source]} 목록 접근 제한(HTTP ${hold.status}) · ${hold.hours}시간 동안 이 목록을 열지 않습니다(${new Date(hold.until).toISOString()}까지).`);
+          } catch (error) { this.log(`목록 접근 기록 실패: ${error.message}`); }
           const folder = saveExport(this.outputDir, source, data);
           this.state.lastResults[source] = this.summary(data);
           this.state.count = data.productCount;

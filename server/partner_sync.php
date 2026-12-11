@@ -131,6 +131,52 @@ function rp_partner_candidates($catalogue, $cache, $id, $retryReview = false) {
     return $result;
 }
 
+// Automatic issuance order. Goldbox deals rotate daily and specials end, so they go first. A return option link is
+// only usable while a fresh listing observation verifies the offer, so returns follow; returns not seen for 30 days
+// (usually gone from Coupang) and deals ending within 15 minutes are deferred instead of spending API calls.
+// A row without a readable observation time is never deferred.
+const RP_PARTNER_RETURN_DEFER_SECONDS = 2592000;
+const RP_PARTNER_DEAL_MIN_REMAINING = 900;
+function rp_partner_issue_rank($product, $now) {
+    if (!is_array($product)) return null;
+    $market = $product['source'] ?? '';
+    if ($market === 'goldbox' || $market === 'specials') {
+        $ends = is_string($product['endsAt'] ?? null) ? strtotime($product['endsAt']) : false;
+        if ($ends !== false && $ends <= $now + RP_PARTNER_DEAL_MIN_REMAINING) return null;
+        return $market === 'goldbox' ? 0 : 1;
+    }
+    if (($product['offerCheck'] ?? null) === 'verified') return 2;
+    $seen = is_string($product['observedAt'] ?? null) ? strtotime($product['observedAt']) : false;
+    if ($seen !== false && $seen < $now - RP_PARTNER_RETURN_DEFER_SECONDS) return null; // unknown age is not deferred
+    return 3;
+}
+function rp_partner_issue_order($catalogue, $urls, $now) {
+    $ranked = array();
+    $deferred = 0;
+    $index = 0;
+    foreach ($urls as $source => $ids) {
+        $best = null;
+        $position = PHP_INT_MAX;
+        foreach ($ids as $productId) {
+            $product = $catalogue['products'][$productId] ?? null;
+            $rank = rp_partner_issue_rank($product, $now);
+            if ($rank === null) continue;
+            $at = is_int($product['position'] ?? null) ? $product['position'] : PHP_INT_MAX;
+            if ($best === null || $rank < $best || ($rank === $best && $at < $position)) { $best = $rank; $position = $at; }
+        }
+        if ($best === null) { $deferred++; continue; }
+        $ranked[] = array($best, $position, $index++, $source, $ids);
+    }
+    usort($ranked, function ($a, $b) {
+        if ($a[0] !== $b[0]) return $a[0] < $b[0] ? -1 : 1;
+        if ($a[1] !== $b[1]) return $a[1] < $b[1] ? -1 : 1;
+        return $a[2] < $b[2] ? -1 : 1;
+    });
+    $ordered = array();
+    foreach ($ranked as $row) $ordered[$row[3]] = $row[4];
+    return array('urls' => $ordered, 'deferred' => $deferred);
+}
+
 // Coupang Partners guide, p. 33: APIs other than Search and Report.
 const RP_PARTNER_DEEPLINK_HOURLY_LIMIT = 100;
 
@@ -174,6 +220,11 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
         if (!rp_partner_cache_valid($cache)) throw new RpPartnerFailure('invalid_cache');
         if (!empty($options['dryRun'])) {
             $pending = rp_partner_candidates($catalogue, $cache, $id, !empty($options['retryReview']));
+            if ($id === null) {
+                $issue = rp_partner_issue_order($catalogue, $pending['urls'], $clock());
+                $pending['urls'] = $issue['urls'];
+                $report['deferredUrls'] = $issue['deferred'];
+            }
             $report['pendingUrls'] = count($pending['urls']);
             $report['ready'] = $pending['ready'];
             $report['needsReview'] = $pending['review'];
@@ -275,6 +326,12 @@ function rp_partner_sync($config, $options, $transport = null, $fixedNow = null)
         // A previously reserved PC request may only settle the same unchanged source URL.
         $delivery = $options['desktopDelivery'] ?? null;
         $refreshId = $options['refreshId'] ?? null;
+        // A delivery settles the exact reserved source and a refresh targets one ready link; neither is reordered.
+        if ($id === null && $delivery === null && $refreshId === null && !empty($options['automatic'])) {
+            $issue = rp_partner_issue_order($catalogue, $pending['urls'], $clock());
+            $pending['urls'] = $issue['urls'];
+            $report['deferredUrls'] = $issue['deferred'];
+        }
         if ($refreshId !== null) {
             $source = $catalogue['products'][$refreshId]['sourceUrl'] ?? null;
             $record = $cache['links'][$refreshId] ?? null;

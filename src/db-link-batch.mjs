@@ -59,7 +59,10 @@ export class DbLinkBatch {
     const unique=[...new Map(list.map(r=>[r.id,r])).values()];
     // Finish the durable upload queue first. Give never-issued options priority over past reviews.
     const staged=convertOnly?[]:unique.filter(r=>r.stage==='staged');
-    const todo=unique.filter(r=>r.stage!=='staged').sort((a,b)=>Number(a.status==='needs_review')-Number(b.status==='needs_review'));
+    // Never-issued options first; then deals that rotate or end soon (goldbox, specials, Fresh) before returns,
+    // and returns whose offer is currently verified before the rest. Stable sort keeps the catalogue order.
+    const rank=r=>({goldbox:0,specials:1,rocketfresh:2}[r.market] ?? (r.offerCheck==='verified'?3:4));
+    const todo=unique.filter(r=>r.stage!=='staged').sort((a,b)=>Number(a.status==='needs_review')-Number(b.status==='needs_review')||rank(a)-rank(b));
     const stats=this.progress={total:staged.length+todo.length,applied:0,converted:0,calls:0,convertOnly,
       skipped:0,failed:0,waitUntil:0,step:'기존 발급 결과 확인'};
     const hold=(row,note)=>{
