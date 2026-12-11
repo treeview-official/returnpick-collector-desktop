@@ -8,6 +8,12 @@ import { createHash } from 'node:crypto';
 export const RETRY_MINUTES = [1, 2, 5, 10, 30, 60];
 const SOURCES = ['returns', 'goldbox', 'specials'];
 const PRICE_CHECK = 'registered_price_check_v1';
+// Rocket Fresh category rows (stage 5). Sent only to a server that advertised this capability for this credential,
+// as a normal gzip list POST to rp-ingest.php?market=rocketfresh; never to an old NAS or the generic list route.
+export const FRESH_SOURCE = 'rocketfresh';
+export const FRESH_KIND = 'rocketfresh_v1';
+export const FRESH_QUERY = 'market=rocketfresh';
+const KNOWN_CAPABILITIES = [PRICE_CHECK, FRESH_KIND];
 const targetId = s => createHash('sha256').update(JSON.stringify([s.serverUrl,s.token])).digest('hex');
 
 export function endpoint(serverUrl, file, query = '') {
@@ -42,7 +48,7 @@ export class ServerSync extends EventEmitter {
     this.lastUploadAt = null; this.lastUploadError = null; this.lastPollAt = null; this.lastPollError = null;
   }
   // Capability belongs only to this server and credential, not to the last server visited by the app.
-  get capabilities() { return this.peer === targetId(this.getServer()) && this.peerUntil > this.now() ? [PRICE_CHECK] : []; }
+  get capabilities() { return this.peer === targetId(this.getServer()) && this.peerUntil > this.now() ? [...(this.peerCaps || [])] : []; }
   configured() { const s = this.getServer(); return !!(s.enabled !== false && s.serverUrl && s.token); }
   pending() {
     try { return fs.readdirSync(this.outboxDir).filter(name => name.endsWith('.json.gz')).sort(); } catch { return []; }
@@ -57,14 +63,20 @@ export class ServerSync extends EventEmitter {
 
   // Saves the finished run to the outbox first, so nothing is lost if the server is unreachable.
   enqueue(source, data) {
-    if (!SOURCES.includes(source) || !/^[\w-]+$/.test(data.runId || '')) throw new Error('업로드할 수집 정보가 올바르지 않습니다.');
+    const fresh = source === FRESH_SOURCE;
+    if ((!SOURCES.includes(source) && !fresh) || !/^[\w-]+$/.test(data?.runId || '')) throw new Error('업로드할 수집 정보가 올바르지 않습니다.');
     const server = this.getServer();
     const check = data.checkKind === PRICE_CHECK;
     if (data.checkKind && !check) throw Error('지원하지 않는 점검 형식입니다.');
     if (check && (!this.configured() || !this.capabilities.includes(PRICE_CHECK) || data.collectionComplete !== false || data.status !== 'partial'))
       throw Error('등록 가격 점검 수신이 확인된 서버에만 보낼 수 있습니다.');
+    if (fresh && (check || !this.configured() || !this.capabilities.includes(FRESH_KIND)))
+      throw Error('로켓프레시 수신(rocketfresh_v1)이 확인된 서버에만 보낼 수 있습니다.');
+    // An empty Fresh run is never a deliverable result (and never a DB success).
+    if (fresh && (data.sourceKey !== FRESH_SOURCE || data.kind !== FRESH_KIND || data.checkKind !== undefined || !Array.isArray(data.products) || !data.products.length || data.productCount !== data.products.length))
+      throw Error('보낼 로켓프레시 결과가 없습니다.');
     const body = zlib.gzipSync(JSON.stringify({ agent: server.agent || 'collector', source, data }));
-    const suffix = check ? `.verified-${targetId(server)}` : '';
+    const suffix = check ? `.verified-${targetId(server)}` : fresh ? `.fresh-${targetId(server)}` : '';
     const file = path.join(this.outboxDir, `${String(this.now()).padStart(15, '0')}-${data.runId}${suffix}.json.gz`);
     fs.writeFileSync(file + '.tmp', body);
     fs.renameSync(file + '.tmp', file);
@@ -88,6 +100,8 @@ export class ServerSync extends EventEmitter {
   }
   routable(name) {
     const verified = name.match(/\.verified-([a-f0-9]{64})\.json\.gz$/);
+    const fresh = name.match(/\.fresh-([a-f0-9]{64})\.json\.gz$/);
+    if (fresh) return fresh[1] === targetId(this.getServer()) && this.capabilities.includes(FRESH_KIND);
     return !verified || (verified[1] === targetId(this.getServer()) && this.capabilities.includes(PRICE_CHECK));
   }
 
@@ -126,6 +140,7 @@ export class ServerSync extends EventEmitter {
         // Never send a price-only check to an old full-row ingest endpoint, including after restart.
         if (!this.routable(name)) continue;
         const verified = name.includes('.verified-');
+        const fresh = name.includes('.fresh-');
         try {
           const payload=fs.readFileSync(file);
           const id=createHash('sha256').update(payload).digest('hex');
@@ -136,7 +151,7 @@ export class ServerSync extends EventEmitter {
               throw Error('가격 점검 저장 확인을 기다리는 중입니다.');
           } else {
             if (this.pendingReceipt === id) result=await this.request('rp-ingest.php','receipt='+id,'{}');
-            if (!result || result.missing) result=await this.request('rp-ingest.php','',payload,true);
+            if (!result || result.missing) result=await this.request('rp-ingest.php',fresh ? FRESH_QUERY : '',payload,true);
           }
           if (result.pending) {
             // Our receipt: ask by receipt next time. Missing/foreign receipt: still only waiting, re-offer later (server dedups by hash).
@@ -148,8 +163,10 @@ export class ServerSync extends EventEmitter {
           }
           // Only a receipt for this exact run, source, kind and payload counts; zero saved is allowed only for checks.
           const run = this.runOf(name, payload);
-          if (!result.ok || result.source !== run.source || (result.runId ?? run.runId) !== run.runId || (result.receipt ?? id) !== id ||
-              (result.kind ?? null) !== (verified ? PRICE_CHECK : null) || !Number.isSafeInteger(result.saved) || result.saved<(verified ? 0 : 1))
+          // Fresh receipts must name the exact run, payload hash and kind explicitly (no defaults) and save at least one row.
+          const freshOk = !fresh || (run.source === FRESH_SOURCE && result.runId === run.runId && result.receipt === id && result.kind === FRESH_KIND);
+          if (!result.ok || !freshOk || result.source !== run.source || (result.runId ?? run.runId) !== run.runId || (result.receipt ?? id) !== id ||
+              (result.kind ?? null) !== (verified ? PRICE_CHECK : fresh ? FRESH_KIND : null) || !Number.isSafeInteger(result.saved) || result.saved<(verified ? 0 : 1))
             throw Error('DB 저장 확인 응답을 기다리는 중입니다.');
           this.pendingReceipt=null;
           this.remember(name, 'confirmed', { source: run.source, saved: result.saved, reviewed: verified ? result.reviewed : null });
@@ -219,14 +236,15 @@ export class ServerSync extends EventEmitter {
     try {
       const peer = targetId(this.getServer());
       const result = await this.request('rp-agent.php', 'action=poll', JSON.stringify({ agent: this.getServer().agent, state: { ...state, outbox: this.pending().length } }));
-      this.peer = result.capabilities?.includes?.(PRICE_CHECK) && Array.isArray(result.capabilities) ? peer : null;
+      this.peerCaps = Array.isArray(result.capabilities) ? KNOWN_CAPABILITIES.filter(kind => result.capabilities.includes(kind)) : [];
+      this.peer = this.peerCaps.length ? peer : null;
       this.peerUntil = this.now() + 120000;
       this.partnerPeer = peer;
       this.partnerLinks = result.partnerLinks ?? null;
       this.lastPollAt = new Date(this.now()).toISOString(); this.lastPollError = null;
       return Array.isArray(result.commands) ? result.commands : [];
     } catch (error) {
-      this.peer = null; this.partnerPeer = null; this.lastPollError = error.message;
+      this.peer = null; this.peerCaps = []; this.partnerPeer = null; this.lastPollError = error.message;
       return [];
     } finally { this.changed(); }
   }
