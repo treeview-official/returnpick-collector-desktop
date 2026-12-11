@@ -4,6 +4,20 @@
   let data={rows:[]},page=0,busy=false,notice='';
   const selected=new Set();
   const size=30;
+  function renderProgress() {
+    const p=data.progress;
+    el('db-pace').hidden=!busy||!p;
+    if(!p||(!busy&&notice!=='일괄 처리 결과')) return;
+    const finished=(p.convertOnly?p.converted:p.applied)+p.failed+p.skipped;
+    const summary=p.step+' · '+finished.toLocaleString()+' / '+p.total.toLocaleString()+'건 · '+
+      (p.convertOnly?'변환 '+p.converted:'반영 '+p.applied)+'건 · 건너뜀 '+p.skipped+'건 · 보류 '+p.failed+'건 · 호출 '+p.calls+'회';
+    if(el('db-summary').textContent!==summary) el('db-summary').textContent=summary;
+    el('db-quota').textContent=Number.isInteger(p.quota?.remaining)?
+      '최근 60분 기준 잔여 '+p.quota.remaining+' / '+p.quota.limit+'회 · 마지막 서버 확인 기준':'시간당 호출 가능 횟수 확인 중';
+    const left=Math.max(0,Math.ceil((p.waitUntil-Date.now())/1000));
+    el('db-next-call').textContent=left?
+      Math.floor(left/60)+'분 '+String(left%60).padStart(2,'0')+'초 후 자동 재개 · '+new Date(p.waitUntil).toLocaleTimeString('ko-KR'):'';
+  }
   function filtered() {
     const query=el('db-search').value.trim().toLowerCase(), filter=el('db-filter').value;
     return data.rows.filter(row=>(!filter || (filter==='missing' && row.eligible) || row.stage===filter || (row.stage!=='applied' && row.status===filter) || (filter==='ready'&&row.stage==='applied')) &&
@@ -36,12 +50,9 @@
     el('db-auto').disabled=busy||(!chosen.length&&scoped);
     el('db-auto').textContent=chosen.length?'선택 '+chosen.length.toLocaleString()+'건 자동 처리':scoped?'선택 항목 자동 처리':'미적용 전체 자동 처리';
     const done=data.rows.filter(row=>row.status==='ready'||row.stage==='applied').length;
-    const p=data.progress;
-    const wait=p?.waitUntil?' · '+new Date(p.waitUntil).toLocaleTimeString('ko-KR')+' 재개':'';
-    el('db-summary').textContent=p && (busy||notice==='일괄 처리 결과')?
-      p.step+wait+' · 대상 '+p.total+'건 · 반영 '+p.applied+'건 · 건너뜀 '+p.skipped+'건 · 보류 '+p.failed+'건':
-      data.at?'전체 '+data.rows.length.toLocaleString()+'건　사용 중 '+done.toLocaleString()+'건　미적용 '+eligible.length.toLocaleString()+'건':
+    el('db-summary').textContent=data.at?'전체 '+data.rows.length.toLocaleString()+'건　사용 중 '+done.toLocaleString()+'건　미적용 '+eligible.length.toLocaleString()+'건':
       '운영 DB를 내려받거나 전체 자동 처리를 시작하세요.';
+    renderProgress();
     el('db-convert').disabled=busy||!chosen.some(row=>!row.protected&&!['applied','staged'].includes(row.stage));
     el('db-upload').disabled=busy||!chosen.some(row=>row.stage==='staged');
     el('db-message').textContent=[notice,'검색 '+rows.length.toLocaleString()+'건','선택 '+chosen.length.toLocaleString()+'건',
@@ -72,14 +83,18 @@
     let active=true,refreshing=false;
     const timer=setInterval(async()=>{
       if(!active||refreshing) return;
-      try {refreshing=true;const latest=await window.collector.dbLinks('view');
-        if(active){data=latest;if(data.progress) notice='일괄 처리 중';renderList();}
+      try {refreshing=true;
+        const p=await window.collector.dbLinks('progress');
+        if(!active||!p) return;
+        if(p.waitUntil && p.waitUntil===data.progress?.waitUntil) {data.progress=p;renderProgress();return;}
+        const latest=await window.collector.dbLinks('view');
+        if(active){data=latest;notice='일괄 처리 중';renderList();}
       } catch{}finally{refreshing=false;}
-    },2500);
+    },1000);
     try {
       data=await window.collector.dbLinks(action,ids);
       if(action==='download'||auto){selected.clear();page=0;}
-      notice=auto?'일괄 처리 결과':{download:'내려받기 완료',convert:'변환 작업 종료',upload:'업로드 작업 종료'}[action];
+      notice=auto||action==='convert'?'일괄 처리 결과':{download:'내려받기 완료',upload:'업로드 작업 종료'}[action];
     } catch(error) {try{data=await window.collector.dbLinks('view');}catch{}notice=error.message.replace(/^Error invoking remote method '[^']+': Error: /,'');}
     finally {active=false;clearInterval(timer);busy=false;renderList();}
   }

@@ -157,6 +157,14 @@ else {
       collector.dbLinks.data={at:1,rows:Array.from({length:65},(_,i)=>({
         id:String(i), title:'옵션 '+i, status:i===0?'ready':'pending',protected:i===1
       }))};
+      // The isolated smoke profile must never request an actual issuance.
+      const originalAction=collector.dbLinkAction.bind(collector);
+      collector.dbLinkAction=(action,ids)=>action==='convert'
+        ? collector.dbLinks.run(action,ids,async op=>{
+            if(op!=='reserveGroup') throw Error('unexpected relay action');
+            return {wait:88,quota:{remaining:40,limit:100,nextIn:88,reason:'pace'}};
+          },{},async()=>{throw Error('unexpected issuance');})
+        : originalAction(action,ids);
       const result = await window.webContents.executeJavaScript(`(async () => {
         const state = await window.collector.state();
         await window.collector.settings({ sourceKey: 'specials' });
@@ -175,11 +183,21 @@ else {
         if(!dbControl('all').indeterminate) throw Error('partial selection state');
         dbControl('clear').click();
         if(dbControl('all').checked || document.documentElement.scrollWidth>innerWidth) throw Error('DB controls or width failed');
+        dbControl('all').click();dbControl('convert').click();
+        const until=Date.now()+8000;
+        while(!dbControl('next-call').textContent && Date.now()<until) await new Promise(r=>setTimeout(r,150));
+        if(dbControl('pace').hidden || !dbControl('quota').textContent.includes('40 / 100') ||
+           !dbControl('next-call').textContent.includes('자동 재개') || document.documentElement.scrollWidth>innerWidth)
+          throw Error('DB pacing UI failed');
+        dbControl('stop').click();
+        while(!dbControl('stop').hidden && Date.now()<until) await new Promise(r=>setTimeout(r,150));
+        if(!dbControl('pace').hidden||!dbControl('summary').textContent.includes('작업 중지')) throw Error('DB stop failed');
         document.getElementById('collect-tab').click();
         const freshToggle = document.getElementById('collect-rocketfresh'), freshSource = document.querySelector('[data-source="rocketfresh"]');
         const secretFree = !/tokenEnc|"token"|partnerKeys"|secret"/.test(JSON.stringify(state));
         return { dbSelection:true, appVersion: state.appVersion, versionLabel: document.querySelector('header #app-version')?.textContent, footerVersion: document.querySelector('footer #footer-version')?.textContent, bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, freshControls: !!freshToggle && !!freshSource, freshDefaultOff: state.config.collectRocketFresh === false && freshToggle?.checked === false, secretFree, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
       })()`);
+      result.dbPacing=true;
       const expectedTitle = `ReturnPick Collector v${runningVersion}`;
       if (result.appVersion !== runningVersion || result.versionLabel !== `실행 버전 ${runningVersion}` || result.footerVersion !== expectedTitle || result.title !== expectedTitle || window.getTitle() !== expectedTitle) throw Error('실행 버전 표시 확인 실패: ' + JSON.stringify(result));
       if (!result.bridge || !result.registeredControls || !result.registeredDefaultOff || !result.freshControls || !result.freshDefaultOff || !result.secretFree || !result.specials || !result.nodeBlocked || result.overflow) throw new Error(JSON.stringify(result));

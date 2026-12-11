@@ -105,6 +105,25 @@ try {
     $file=$config['partner_links_file'];
     $rateFile=$file.'.rate.json';
     $t=$later+8;
+    $idle=array('calls'=>array(),'pausedUntil'=>0);
+    expect_value(0,rp_db_schedule($idle,$t)['nextIn']);
+    $burst=array('calls'=>array_fill(0,60,$t),'pausedUntil'=>0);
+    expect_value(88,rp_db_schedule($burst,$t)['nextIn']);
+    expect_value(40,rp_db_schedule($burst,$t)['remaining']);
+    expect_value(0,rp_db_schedule($burst,$t+88)['nextIn']);
+    // Spread a full hour over 100 calls, then release one slot at a time.
+    for ($i=0;$i<200;$i++) {
+        $at=$t+36*$i;
+        $idle['calls']=array_values(array_filter($idle['calls'],function($s) use ($at){return $s>$at-3600;}));
+        expect_value(0,rp_db_schedule($idle,$at)['nextIn']);
+        rp_partner_reserve($idle,$at);
+        expect_value(36,rp_db_schedule($idle,$at)['nextIn']);
+    }
+    rp_partner_atomic_json($rateFile,$burst+array('version'=>1));
+    $spaced=rp_db_links($config,'reserveGroup',array('rows'=>array($mixed[1]),'paced'=>true),$t+8);
+    expect_value(80,$spaced['wait']);
+    expect_value(60,count(rp_partner_json($rateFile)['calls']));
+    expect_value(false,isset(rp_partner_json($rateFile)['manual']));
     $callsInWindow=array_merge(array($t-3590),array_fill(0,59,$t-100));
     rp_partner_atomic_json($rateFile,array('version'=>1,'calls'=>$callsInWindow,'pausedUntil'=>0));
     for ($i=61;$i<=99;$i++) expect_value(0,rp_preflight($file,'reserve',array(),$t)['wait']);

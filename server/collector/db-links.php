@@ -12,6 +12,25 @@ function rp_db_current($cache,$id,$product) {
     $url=rp_ready_url($cache,$id,$product['sourceUrl']);
     return $url ?? (isset($product['alias']) ? rp_ready_url($cache,$product['alias'],$product['sourceUrl']) : null);
 }
+// Space DB calls across upcoming releases in the rolling window. Other collection
+// jobs can consume slots too, so recompute under the same lock on every reservation.
+function rp_db_schedule($rate,$now) {
+    $times=$rate['calls'];
+    sort($times,SORT_NUMERIC);
+    $remaining=max(0,RP_PARTNER_DEEPLINK_HOURLY_LIMIT-count($times));
+    $next=$now+rp_partner_wait_seconds($rate,$now);
+    if ($times) {
+        $last=end($times);
+        foreach ($times as $i=>$stamp) {
+            // By this expiry there are at most remaining+i slots before the next one.
+            $interval=(int)ceil(($stamp+3600-$last)/($remaining+$i+1));
+            $next=max($next,$last+$interval);
+        }
+    }
+    return array('remaining'=>$remaining,'limit'=>RP_PARTNER_DEEPLINK_HOURLY_LIMIT,
+        'nextIn'=>$next-$now,'reason'=>$rate['pausedUntil']>$now?'cooldown':($remaining?'pace':'quota'));
+}
+
 function rp_db_group($file,$catalogue,$cache,$input,$now) {
     $rows=$input['rows'] ?? null;
     if (!is_array($rows) || !$rows || count($rows)>10) throw new RpPartnerFailure('invalid_batch');
@@ -41,12 +60,13 @@ function rp_db_group($file,$catalogue,$cache,$input,$now) {
         $tickets[$id]=$ticket;
     }
     if ($tickets) {
-        $wait=rp_partner_wait_seconds($rate,$now);
-        if ($wait>0) return array('ok'=>true,'wait'=>$wait);
+        $quota=rp_db_schedule($rate,$now);
+        $wait=($input['paced'] ?? false)===true?$quota['nextIn']:rp_partner_wait_seconds($rate,$now);
+        if ($wait>0) return array('ok'=>true,'wait'=>$wait,'quota'=>$quota);
         rp_partner_reserve($rate,$now);
         rp_partner_atomic_json($file.'.rate.json',$rate);
     }
-    return array('ok'=>true,'tickets'=>$tickets,'skip'=>$skip);
+    return array('ok'=>true,'tickets'=>$tickets,'skip'=>$skip,'quota'=>rp_db_schedule($rate,$now));
 }
 
 

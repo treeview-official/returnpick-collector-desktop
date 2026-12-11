@@ -22,6 +22,53 @@ function harness(t,n=4) {
   };
   return {db,rows,relay,uploads,calls,issue};
 }
+test('conversion only groups 10+10+1, waits on shared quota and resumes without uploading',async t=>{
+  const {db,rows,relay,uploads,issue}=harness(t,21);
+  let now=1000, attempts=0;
+  db.now=()=>now;db.sleep=async ms=>{now+=ms;};
+  const times=[];
+  const server=async(op,x)=>{
+    if(op!=='reserveGroup') return relay(op,x);
+    assert.equal(x.paced,true);
+    if(++attempts===2) return {wait:80,quota:{remaining:0,limit:100,reason:'quota'}};
+    return {...await relay(op,x),quota:{remaining:99,limit:100,nextIn:36,reason:'pace'}};
+  };
+  await db.run('download',[],server);
+  const view=await db.run('convert',rows.map(r=>r.id),server,{},urls=>{
+    times.push([now,urls.length]);return issue(urls);
+  });
+  assert.deepEqual(times,[[1000,10],[117000,10],[153000,1]]);
+  assert.equal(view.progress.converted,21);assert.equal(view.progress.calls,3);
+  assert.equal(uploads.length,0);assert(view.rows.every(r=>r.stage==='staged'));
+  await db.run('upload',rows.map(r=>r.id),server);
+  assert.equal(uploads.length,21);
+});
+test('429 waits through Retry-After then rechecks and sends only the affected group',async t=>{
+  const {db,relay,uploads,issue}=harness(t,2);
+  let now=0,limited=false;
+  db.now=()=>now;db.sleep=async ms=>{now+=ms;};
+  const times=[];
+  const server=async(op,x)=>{
+    if(op==='failure'){limited=x.limited;assert.equal(x.retryAfter,120);return {ok:true};}
+    return relay(op,x);
+  };
+  const view=await db.run('fillAll',[],server,{},urls=>{
+    times.push(now);return limited?issue(urls):{status:429,body:{},retryAfter:120};
+  });
+  assert.deepEqual(times,[0,120000]);assert.equal(uploads.length,2);assert.equal(view.progress.failed,0);
+});
+test('stop during pacing never reserves or issues another group',async t=>{
+  const {db,relay,uploads,issue}=harness(t,12);
+  let reservations=0;
+  db.sleep=async()=>{assert((await db.run('progress')).waitUntil>0);await db.run('stop');};
+  const server=async(op,x)=>{
+    if(op!=='reserveGroup') return relay(op,x);
+    reservations++;return {...await relay(op,x),quota:{nextIn:36,reason:'pace'}};
+  };
+  const view=await db.run('fillAll',[],server,{},issue);
+  assert.equal(reservations,1);assert.equal(uploads.length,10);
+  assert.equal(view.progress.waitUntil,0);assert.equal(view.progress.step,'작업 중지');
+});
 test('all pages: skip live links, protected and removed rows, upload staged work before issuing missing links',async t=>{
   const {db,rows,relay,uploads,calls,issue}=harness(t,67);
   rows[0].status='ready';rows[1].protected=true;rows[2].status='removed';rows[3].status='needs_review';

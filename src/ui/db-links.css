@@ -30,3 +30,5 @@
 .db-table th:nth-child(3) {width:15%}
 .db-table th:last-child {width:28%}
 .db-table td {overflow-wrap:anywhere}
+#db-pace {display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px 16px;background:#f2f7ff;color:#334d75;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:13px;font-variant-numeric:tabular-nums}
+#db-next-call {color:#174fac;font-weight:600}

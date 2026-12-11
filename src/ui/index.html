@@ -97,7 +97,7 @@
       <div class="section-title"><h2>기존 DB 링크</h2><span id="db-date"></span></div>
       <div class="db-intro">
         <div><strong>운영 DB 내려받기 → PC 딥링크 변환 → 서버 업로드</strong>
-        <p>사용 중인 링크는 건너뛰고, 상품과 옵션이 일치하는 결과만 올립니다.</p></div>
+        <p>사용 중인 링크는 건너뛰고 최대 10건씩 변환합니다. 남은 호출 횟수에 맞춰 자동으로 이어갑니다.</p></div>
         <button class="primary" id="db-auto">미적용 전체 자동 처리</button>
         <button class="stop" id="db-stop" hidden>처리 중지</button>
       </div>
@@ -109,6 +109,9 @@
         <span id="db-match"></span>
       </div>
       <div id="db-summary" aria-live="polite"></div>
+      <div id="db-pace" hidden>
+        <span id="db-quota"></span><span id="db-next-call"></span>
+      </div>
       <div class="db-tools">
         <input type="search" id="db-search" aria-label="상품 검색" placeholder="상품명 또는 옵션 ID">
         <select id="db-filter" aria-label="링크 상태"><option value="">전체 상태</option><option value="missing">미적용 전체</option><option value="pending">미발급</option><option value="ready">사용 중</option><option value="needs_review">검증 보류</option><option value="staged">업로드 대기</option><option value="applied">업로드 완료</option><option value="error">확인 필요</option></select>

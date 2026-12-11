@@ -8,7 +8,9 @@ const reasons = {already_ready:'이미 적용됨 · 다시 내려받기',changed
   protected:'수동 검증 링크',sync_busy:'서버 작업 중 · 잠시 후 재시도',worker_blocked:'발급 서버 확인 필요',
   hourly_budget_exhausted:'시간당 발급 한도 도달',api_cooldown:'쿠팡 API 재시도 대기'};
 export class DbLinkBatch {
-  constructor(profile) {
+  constructor(profile,{now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}) {
+    this.now=now;
+    this.sleep=sleep;
     this.snapshotFile=path.join(profile,'db-links-snapshot.json');
     this.workFile=path.join(profile,'db-links-work.json');
     this.data=readJson(this.snapshotFile,{at:null,rows:[]});
@@ -38,14 +40,24 @@ export class DbLinkBatch {
     this.work[id]=work;
     writeJson(this.workFile,this.work);
   }
-  async fill(ids,relay,keys,issue) {
+  async waitForSlot(until) {
+    const stats=this.progress;
+    if(until<=this.now()||this.stopping) return;
+    stats.step=({cooldown:'쿠팡 요청 제한 대기',quota:'시간당 한도 대기',pace:'다음 묶음 대기'})[stats.quota?.reason]||'발급 한도 대기';
+    stats.waitUntil=until;
+    while(!this.stopping && this.now()<until)
+      await this.sleep(Math.min(1000,until-this.now()));
+    stats.waitUntil=0;
+  }
+  async fill(ids,relay,keys,issue,convertOnly=false) {
     const selected=ids===null?null:new Set(ids);
     const list=this.view().rows.filter(r=>(!selected||selected.has(r.id)) && r.eligible);
     const unique=[...new Map(list.map(r=>[r.id,r])).values()];
     // Finish the durable upload queue first. Give never-issued options priority over past reviews.
-    const staged=unique.filter(r=>r.stage==='staged');
+    const staged=convertOnly?[]:unique.filter(r=>r.stage==='staged');
     const todo=unique.filter(r=>r.stage!=='staged').sort((a,b)=>Number(a.status==='needs_review')-Number(b.status==='needs_review'));
-    const stats=this.progress={total:unique.length,applied:0,skipped:0,failed:0,waitUntil:0,step:'기존 발급 결과 확인'};
+    const stats=this.progress={total:staged.length+todo.length,applied:0,converted:0,calls:0,convertOnly,
+      skipped:0,failed:0,waitUntil:0,step:'기존 발급 결과 확인'};
     const hold=(row,note)=>{
       this.work[row.id]={stage:'error',note};stats.failed++;
     };
@@ -68,17 +80,17 @@ export class DbLinkBatch {
     const groups=[];
     for(let i=0;i<todo.length;i+=10) groups.push(todo.slice(i,i+10));
     const tickets=new Map();
+    let nextAt=0;
     while(groups.length && !this.stopping) {
+      await this.waitForSlot(nextAt);
+      if(this.stopping) break;
       stats.step='운영 링크 재확인';
       const group=groups.shift();
-      const res=await relay('reserveGroup',{rows:group.map(r=>({id:r.id,revision:r.revision,ticket:tickets.get(r.id)}))});
+      const res=await relay('reserveGroup',{paced:true,rows:group.map(r=>({id:r.id,revision:r.revision,ticket:tickets.get(r.id)}))});
+      stats.quota=res.quota;
+      nextAt=this.now()+(res.wait||res.quota?.nextIn||0)*1000;
       if(res.wait>0) {
         groups.unshift(group);
-        stats.step='호출 한도 대기 · 자동 재개';
-        stats.waitUntil=Date.now()+res.wait*1000;
-        while(!this.stopping && Date.now()<stats.waitUntil)
-          await new Promise(resolve=>setTimeout(resolve,Math.min(1000,stats.waitUntil-Date.now())));
-        stats.waitUntil=0;
         continue;
       }
       if(!res.tickets || !res.skip) throw Error('운영 서버의 일괄 발급 설정을 확인해주세요.');
@@ -91,12 +103,15 @@ export class DbLinkBatch {
         } else throw Error('발급 예약을 확인할 수 없습니다.');
       }
       writeJson(this.workFile,this.work);
-      if(!active.length) continue;
+      if(!active.length||this.stopping) continue;
       stats.step='PC에서 쿠팡 딥링크 발급';
+      stats.calls++;
       const {status,body,retryAfter}=await issue(active.map(r=>r.source),keys);
       if(status===429 || retryAfter>0) {
         const row=active[0];
         await relay('failure',{id:row.id,revision:row.revision,ticket:tickets.get(row.id),limited:true,retryAfter});
+        stats.quota={...stats.quota,reason:'cooldown'};
+        nextAt=Math.max(nextAt,this.now()+(retryAfter||3600)*1000);
         groups.unshift(active);continue;
       }
       if(status===400 || (body.rCode==='400' && body.rMessage==='url convert failed')) {
@@ -118,10 +133,10 @@ export class DbLinkBatch {
             '반품 상세 조건 누락 · 업로드 보류':'원본·상품 옵션·딥링크 검증 보류');continue;
         }
         this.work[row.id]={stage:'staged',revision:row.revision,ticket:tickets.get(row.id),result,note:'변환 완료 · 업로드 대기'};
-        converted.push(row);
+        converted.push(row);stats.converted++;
       }
       writeJson(this.workFile,this.work);
-      for(const row of converted) {if(this.stopping) break;await upload(row);}
+      if(!convertOnly) for(const row of converted) {if(this.stopping) break;await upload(row);}
     }
     stats.step=this.stopping?'작업 중지':'작업 완료';
     return this.view();
@@ -129,6 +144,7 @@ export class DbLinkBatch {
 
   async run(action,ids,relay,keys,issue=issueOnPc) {
     if(action==='view') return this.view();
+    if(action==='progress') return this.progress;
     if(action==='stop') { this.stopping=true; return; }
     if(this.busy) throw Error('현재 작업을 마친 뒤 다시 시도해주세요.');
     if(action==='local'||action==='all') {
@@ -159,38 +175,19 @@ export class DbLinkBatch {
         return this.view();
       }
       if(!Array.isArray(ids)||!['convert','upload'].includes(action)) throw Error('작업을 다시 선택해주세요.');
+      if(action==='convert') return await this.fill(ids,relay,keys,issue,true);
       const selected=new Set(ids);
       for(const row of this.view().rows) {
         if(this.stopping) break;
         if(!selected.has(row.id)||!row.eligible||row.status==='removed') continue;
         const work=this.work[row.id];
         try {
-          if(action==='upload') {
-            if(work?.stage!=='staged') continue;
-            await relay('upload',{id:row.id,revision:work.revision,ticket:work.ticket,result:work.result});
-            this.save(row.id,{stage:'applied',note:'사이트 반영 완료',result:work.result});
-          } else {
-            if(work?.stage==='staged'||work?.stage==='applied') continue;
-            const {ticket}=await relay('reserve',{id:row.id,revision:row.revision});
-            const response=await issue(row.source,keys);
-            if(response.status!==200||response.body?.rCode!=='0') {
-              this.save(row.id,{stage:'error',note:'쿠팡 응답 '+response.status+' / '+(response.body?.rCode ?? '코드 없음')});
-              await relay('failure',{id:row.id,revision:row.revision,ticket,retryAfter:response.retryAfter,limited:response.status===429});
-              if(!response.retryAfter && (response.status===400||response.body?.rMessage==='url convert failed')) continue;
-              break;
-            }
-            const result=response.body.data?.[0];
-            if(!result?.shortenUrl||!result.landingUrl||result.originalUrl!==row.source) {
-              this.save(row.id,{stage:'error',note:'쿠팡 응답의 원본·발급 주소 확인 필요'}); continue;
-            }
-            if(!hasUsedContext(row.source,result.landingUrl)) {
-              this.save(row.id,{stage:'error',note:'반품 상세 조건 누락 · 업로드 보류'}); continue;
-            }
-            this.save(row.id,{stage:'staged',revision:row.revision,ticket,result,note:'변환 완료 · 업로드 대기'});
-          }
+          if(work?.stage!=='staged') continue;
+          await relay('upload',{id:row.id,revision:work.revision,ticket:work.ticket,result:work.result});
+          this.save(row.id,{stage:'applied',note:'사이트 반영 완료',result:work.result});
         } catch(error) {
           const note=reasons[error.code] || error.message;
-          if(action==='upload' && work?.stage==='staged' && !['changed','option_unverified','protected','already_ready'].includes(error.code))
+          if(!['changed','option_unverified','protected','already_ready'].includes(error.code))
             this.save(row.id,{...work,note:'업로드 대기 · '+note});
           else this.save(row.id,{stage:'error',note});
           if(!['changed','option_busy','option_unverified','protected','already_ready'].includes(error.code)) break;

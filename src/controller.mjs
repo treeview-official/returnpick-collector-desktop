@@ -165,7 +165,7 @@ export class Collector extends EventEmitter {
     return this.snapshot();
   }
   dbLinkAction(action,ids) {
-    if (['view','stop','local','all'].includes(action)) return this.dbLinks.run(action);
+    if (['view','progress','stop','local','all'].includes(action)) return this.dbLinks.run(action);
     if (!this.sync.configured()) throw Error('서버 자동 저장 연결을 먼저 설정해주세요.');
     return this.dbLinks.run(action,ids,partnerRelay({serverUrl:this.config.serverUrl,token:this.token},this.partnerKeys),this.partnerKeys);
   }
