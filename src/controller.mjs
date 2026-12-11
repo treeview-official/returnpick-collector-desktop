@@ -686,7 +686,7 @@ export class Collector extends EventEmitter {
       const commands = await this.sync.poll({ phase: this.state.phase, source: this.state.currentSource || this.config.sourceKey, count: this.state.count,
         lastAction: this.state.lastAction, nextRunAt: this.state.nextRunAt ? new Date(this.state.nextRunAt).toISOString() : null,
         repeat: this.config.repeat, version: this.version });
-      if (!this.sync.lastPollError && !this.sync.flushing && !this.sync.pending().length && !this.running && validKeys(this.partnerKeys)) {
+      if (!this.sync.lastPollError && !this.dbLinks.busy && !this.sync.flushing && !this.sync.pending().length && !this.running && validKeys(this.partnerKeys)) {
         try {
           const note = await runPartnerWork({profile:this.profile,server:{serverUrl:this.config.serverUrl,token:this.token},keys:this.partnerKeys});
           if (note) this.log(note);

@@ -154,6 +154,9 @@ else {
   }
   if (smoke) {
     try {
+      collector.dbLinks.data={at:1,rows:Array.from({length:65},(_,i)=>({
+        id:String(i), title:'옵션 '+i, status:i===0?'ready':'pending',protected:i===1
+      }))};
       const result = await window.webContents.executeJavaScript(`(async () => {
         const state = await window.collector.state();
         await window.collector.settings({ sourceKey: 'specials' });
@@ -162,10 +165,20 @@ else {
         document.getElementById('db-tab').click();
         await window.collector.dbLinks('view');
         if (document.getElementById('db-screen').hidden || !document.getElementById('collect-screen').hidden) throw Error('DB tab unavailable');
+        const dbControl=id=>document.getElementById('db-'+id);
+        dbControl('all').click();
+        if(!dbControl('auto').textContent.includes('63건') || dbControl('rows').querySelectorAll('input:disabled').length!==2)
+          throw Error('DB ready or protected skip failed');
+        dbControl('next').click();dbControl('next').click();
+        if(dbControl('rows').querySelectorAll('input:checked').length!==5) throw Error('DB select all pages failed');
+        dbControl('rows').querySelector('input').click();
+        if(!dbControl('all').indeterminate) throw Error('partial selection state');
+        dbControl('clear').click();
+        if(dbControl('all').checked || document.documentElement.scrollWidth>innerWidth) throw Error('DB controls or width failed');
         document.getElementById('collect-tab').click();
         const freshToggle = document.getElementById('collect-rocketfresh'), freshSource = document.querySelector('[data-source="rocketfresh"]');
         const secretFree = !/tokenEnc|"token"|partnerKeys"|secret"/.test(JSON.stringify(state));
-        return { appVersion: state.appVersion, versionLabel: document.querySelector('header #app-version')?.textContent, footerVersion: document.querySelector('footer #footer-version')?.textContent, bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, freshControls: !!freshToggle && !!freshSource, freshDefaultOff: state.config.collectRocketFresh === false && freshToggle?.checked === false, secretFree, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
+        return { dbSelection:true, appVersion: state.appVersion, versionLabel: document.querySelector('header #app-version')?.textContent, footerVersion: document.querySelector('footer #footer-version')?.textContent, bridge: !!state.config, registeredControls: typeof window.collector.checkRegistered === 'function' && !!registeredButton && !!registeredToggle, registeredDefaultOff: state.config.checkRegisteredPrices === false && registeredToggle?.checked === false, freshControls: !!freshToggle && !!freshSource, freshDefaultOff: state.config.collectRocketFresh === false && freshToggle?.checked === false, secretFree, specials: !!specials, buttons: document.querySelectorAll('button').length, title: document.title, nodeBlocked: typeof require === 'undefined', overflow: document.documentElement.scrollWidth > innerWidth };
       })()`);
       const expectedTitle = `ReturnPick Collector v${runningVersion}`;
       if (result.appVersion !== runningVersion || result.versionLabel !== `실행 버전 ${runningVersion}` || result.footerVersion !== expectedTitle || result.title !== expectedTitle || window.getTitle() !== expectedTitle) throw Error('실행 버전 표시 확인 실패: ' + JSON.stringify(result));

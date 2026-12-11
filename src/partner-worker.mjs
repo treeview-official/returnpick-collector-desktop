@@ -51,7 +51,7 @@ export function partnerRelay(server,keys,fetcher = fetch) {
     });
     const reply = await res.json().catch(()=>null);
     if (!res.ok || !reply) {
-      const error = Error('발급 서버 응답 '+res.status);
+      const error = Error(res.status===401?'업로드 토큰 인증 실패 (401) · 상품 수집에서 서버 연결 확인':res.status===403?'PC 딥링크 발급 키 확인 필요 (403)':'발급 서버 응답 '+res.status);
       error.code = typeof reply?.error === 'string' ? reply.error : '';
       throw error;
     }

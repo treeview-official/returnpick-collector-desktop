@@ -39,7 +39,7 @@ export function matchLegacy(rows,legacy) {
     const current = active.get(local.option);
     if (!current || current.source !== local.source) {
       return {id:'local-'+index,title:local.option,status:'removed',source:local.source,
-        protected:true,legacy:local.short,note:current?'운영 원본 주소 변경':'운영 목록에 없는 옵션'};
+        protected:true,eligible:false,legacy:local.short,note:current?'운영 원본 주소 변경':'운영 목록에 없는 옵션'};
     }
     return {...current,legacy:local.short,note:current.note || (local.usedMissing?'반품 상세 조건 재확인 필요':'원본 일치')};
   });

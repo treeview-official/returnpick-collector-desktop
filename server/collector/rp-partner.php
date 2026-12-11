@@ -18,7 +18,7 @@ if ($raw === false || strlen($raw) > 65536) denied(413,'response too large');
 $input = json_decode($raw,true);
 if (!is_array($input)) denied(400,'invalid request');
 try {
-    $reply = in_array($action,array('reserve','upload','failure'),true)
+    $reply = in_array($action,array('reserve','reserveGroup','upload','failure'),true)
         ? rp_db_links($config,$action,$input,time()) : rp_pc_relay($dir,$action,$input,time());
 }
 catch (RpPartnerFailure $error) { denied(409,$error->getMessage()); }

@@ -99,6 +99,12 @@ try {
     expect_value($upload['result']['shortenUrl'],rp_partner_target($option['id'],$config['catalogue_file'],$config['partner_links_file'])['url']);
     try {rp_db_links($config,'reserve',$oldRevision,$later+6);throw new RuntimeException('stale revision accepted');}
     catch(RpPartnerFailure $e) {expect_value('changed',$e->getMessage());}
+    $mixed=rp_db_links($config,'download',array(),$later+7)['rows'];
+    $group=rp_db_links($config,'reserveGroup',array('rows'=>array($mixed[0],$mixed[1],$mixed[2])),$later+8);
+    expect_value('already_ready',$group['skip'][$mixed[0]['id']]);
+    expect_value('already_ready',$group['skip'][$mixed[2]['id']]);
+    expect_value(1,count($group['tickets']));
+    expect_value(48,strlen($group['tickets'][$mixed[1]['id']]));
     echo "Partner queue and DB link updates: passed\n";
 } finally {
     foreach (glob($dir . '/*') as $file) unlink($file);

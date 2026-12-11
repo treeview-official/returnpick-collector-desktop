@@ -23,9 +23,9 @@ with tempfile.TemporaryDirectory() as temp:
     url='http://'+host+'/'
     server=subprocess.Popen(['php','-n','-S',host,'-t',str(doc)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
-        def post(action,value,expected=200,proof='b'*64):
+        def post(action,value,expected=200,proof='b'*64,token='fixture'):
             body=value if isinstance(value,bytes) else json.dumps(value).encode()
-            headers={'X-RP-Token':'fixture','X-RP-Worker':proof,'Content-Type':'application/json'}
+            headers={'X-RP-Token':token,'X-RP-Worker':proof,'Content-Type':'application/json'}
             if isinstance(value,bytes): headers['Content-Encoding']='gzip'
             req=urllib.request.Request(url+'collector/rp-preflight.php?action='+action,body,headers)
             try: res=urllib.request.urlopen(req,timeout=4)
@@ -36,6 +36,13 @@ with tempfile.TemporaryDirectory() as temp:
         for tries in range(50):
             try: post('index',{},403,'a'*64);break
             except urllib.error.URLError:time.sleep(.1)
+        device='rp_'+'c'*16+'_'+'d'*64
+        device_file=root/('desktop-device-'+'c'*16+'.sha256')
+        device_file.write_text(sha(device.encode()))
+        assert post('index',{},token=device)['version']==1
+        post('index',{},401,token=device+'x')
+        device_file.unlink()
+        post('index',{},401,token=device)
         assert post('index',{})['version']==1
         assert post('reserve',{})['wait']==0
         blocks={'products':[],'complete':True}

@@ -15,9 +15,18 @@ $queue = $private . '/desktop-upload-queue';
 function authorize($role) {
     global $private;
     $token = isset($_SERVER['HTTP_X_RP_TOKEN']) ? $_SERVER['HTTP_X_RP_TOKEN'] : '';
+    if (!is_string($token) || !$token || strlen($token)>300) denied(401,'authentication required');
+    $digest=hash('sha256',$token);
     $hash = @file_get_contents($private . '/desktop-' . $role . '.sha256');
     if ($hash === false) denied(503, 'relay not configured');
-    if (!$token || strlen($token)>300 || !hash_equals(trim($hash),hash('sha256',$token))) denied(401,'authentication required');
+    if (hash_equals(trim($hash),$digest)) return;
+    // Optional, independently revocable PC credentials never authorize a NAS queue worker.
+    if ($role==='upload' && preg_match('/^rp_([a-f0-9]{16})_[a-f0-9]{64}$/D',$token,$parts)) {
+        $deviceFile=$private.'/desktop-device-'.$parts[1].'.sha256';
+        $deviceHash=is_link($deviceFile) ? false : @file_get_contents($deviceFile);
+        if ($deviceHash!==false && hash_equals(trim($deviceHash),$digest)) return;
+    }
+    denied(401,'authentication required');
 }
 function queue_ready() {
     global $queue;

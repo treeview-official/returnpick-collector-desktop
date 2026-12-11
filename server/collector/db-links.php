@@ -6,6 +6,50 @@ function rp_db_revision($source,$record) {
     return hash('sha256',$source . "\n" . json_encode($record,JSON_UNESCAPED_SLASHES));
 }
 
+
+// Resolve the same effective link used by go.php, including Rocket Fresh aliases.
+function rp_db_current($cache,$id,$product) {
+    $url=rp_ready_url($cache,$id,$product['sourceUrl']);
+    return $url ?? (isset($product['alias']) ? rp_ready_url($cache,$product['alias'],$product['sourceUrl']) : null);
+}
+function rp_db_group($file,$catalogue,$cache,$input,$now) {
+    $rows=$input['rows'] ?? null;
+    if (!is_array($rows) || !$rows || count($rows)>10) throw new RpPartnerFailure('invalid_batch');
+    if (!rp_partner_pilot_valid($cache,$catalogue)) throw new RpPartnerFailure('worker_blocked');
+    $dir=dirname($file);
+    $state=rp_partner_json($dir.'/desktop-partner-state.json',true);
+    if (($state['state'] ?? '')==='blocked') throw new RpPartnerFailure('worker_blocked');
+    $job=rp_partner_json($dir.'/pc-partner-job.json',true);
+    $rate=rp_partner_rate($file.'.rate.json',$now);
+    $tickets=array(); $skip=array();
+    foreach ($rows as $row) {
+        $id=$row['id'] ?? null;
+        if (!rp_public_id_valid($id)) throw new RpPartnerFailure('invalid_option');
+        $p=$catalogue['products'][$id] ?? null;
+        $source=$p['sourceUrl'] ?? null;
+        $record=$cache['links'][$id] ?? null;
+        if (!$source || ($row['revision'] ?? '')!==rp_db_revision($source,$record)) { $skip[$id]='changed'; continue; }
+        if (rp_db_current($cache,$id,$p)) { $skip[$id]='already_ready'; continue; }
+        $hash=hash('sha256',$source);
+        if (($record['sourceHash'] ?? '')===$hash && ($record['validation']['method'] ?? '')==='manual_browser') { $skip[$id]='protected'; continue; }
+        if (!rp_partner_option_matches($id,$source)) { $skip[$id]='option_unverified'; continue; }
+        $prior=$rate['manual'][$hash] ?? null;
+        if (($job && $job['expires']>$now && $job['source']===$source) ||
+            ($prior && $prior['at']>$now-900 && ($row['ticket'] ?? null)!==$prior['ticket'])) { $skip[$id]='option_busy';continue; }
+        $ticket=bin2hex(random_bytes(24));
+        $rate['manual'][$hash]=array('at'=>$now,'ticket'=>$ticket,'id'=>$id);
+        $tickets[$id]=$ticket;
+    }
+    if ($tickets) {
+        if ($rate['pausedUntil']>$now || count($rate['calls'])>=60)
+            return array('ok'=>true,'wait'=>max($rate['pausedUntil'],count($rate['calls'])>=60?min($rate['calls'])+3600:0)-$now);
+        rp_partner_reserve($rate,$now);
+        rp_partner_atomic_json($file.'.rate.json',$rate);
+    }
+    return array('ok'=>true,'tickets'=>$tickets,'skip'=>$skip);
+}
+
+
 function rp_db_links($config,$action,$input,$now) {
     $file = $config['partner_links_file'];
     $dir = dirname($file);
@@ -19,6 +63,14 @@ function rp_db_links($config,$action,$input,$now) {
         if (!$catalogue['complete']) throw new RpPartnerFailure('incomplete_catalogue');
         $cache = rp_partner_json($file);
         if (!rp_partner_cache_valid($cache)) throw new RpPartnerFailure('invalid_cache');
+        $fresh=rp_partner_json($config['catalogue_file'])['rocketfresh']['products'] ?? array();
+        foreach ($fresh as $freshRow) {
+            $freshId=$freshRow['id'] ?? null;
+            if (!rp_fresh_id_valid($freshId) || !rp_fresh_row_valid($freshRow,$freshId)) continue;
+            $catalogue['products'][$freshId]=array('sourceUrl'=>$freshRow['originalUrl'],'source'=>'rocketfresh',
+                'title'=>$freshRow['title'] ?? '','alias'=>$freshRow['freshOriginId']);
+        }
+        if ($action==='reserveGroup') return rp_db_group($file,$catalogue,$cache,$input,$now);
         if ($action === 'download') {
             $rows = array();
             foreach ($catalogue['products'] as $id=>$product) {
@@ -26,15 +78,16 @@ function rp_db_links($config,$action,$input,$now) {
                 if (!$source) continue;
                 $record = $cache['links'][$id] ?? null;
                 $same = ($record['sourceHash'] ?? '') === hash('sha256',$source);
-                $state = $same ? ($record['status'] ?? 'pending') : 'pending';
+                $target=rp_db_current($cache,$id,$product);
+                $state=$target?'ready':($same && ($record['status'] ?? '')==='needs_review'?'needs_review':'pending');
                 $rows[] = array('id'=>(string)$id,'title'=>$product['title'],'source'=>$source,'market'=>$product['source'],
                     'status'=>$state,'protected'=>$same && ($record['validation']['method'] ?? '') === 'manual_browser',
-                    'partner'=>$state === 'ready' ? ($record['shortenUrl'] ?? null) : null,'revision'=>rp_db_revision($source,$record));
+                    'partner'=>$target,'revision'=>rp_db_revision($source,$record));
             }
             return array('ok'=>true,'at'=>$now,'rows'=>$rows);
         }
         $id = $input['id'] ?? null;
-        if (!rp_partner_id_valid($id)) throw new RpPartnerFailure('invalid_option');
+        if (!rp_public_id_valid($id)) throw new RpPartnerFailure('invalid_option');
         $source = $catalogue['products'][$id]['sourceUrl'] ?? null;
         if (!$source) throw new RpPartnerFailure('changed');
         $hash = hash('sha256',$source);
@@ -46,6 +99,7 @@ function rp_db_links($config,$action,$input,$now) {
             return array('ok'=>true,'status'=>'applied');
         if (($input['revision'] ?? '') !== rp_db_revision($source,$record)) throw new RpPartnerFailure('changed');
         if (($record['sourceHash'] ?? '') === $hash && ($record['validation']['method'] ?? '') === 'manual_browser') throw new RpPartnerFailure('protected');
+        if (rp_db_current($cache,$id,$catalogue['products'][$id])) throw new RpPartnerFailure('already_ready');
         if (!rp_partner_pilot_valid($cache,$catalogue) || !rp_partner_option_matches($id,$source)) throw new RpPartnerFailure('option_unverified');
         $entry = $rate['manual'][$hash] ?? null;
         if ($action === 'reserve') {
@@ -62,7 +116,9 @@ function rp_db_links($config,$action,$input,$now) {
         }
         if (!$entry || $entry['id'] !== $id || $entry['ticket'] !== $ticket) throw new RpPartnerFailure('changed');
         if ($action === 'failure') {
-            $rate['pausedUntil'] = max($rate['pausedUntil'],$now+max(3600,min(86400,(int)($input['retryAfter'] ?? 0))));
+            if (!empty($input['limited']) || !empty($input['retryAfter'])) {
+                $rate['pausedUntil'] = max($rate['pausedUntil'],$now+min(86400,max(1,(int)(($input['retryAfter'] ?? 0) ?: 3600))));
+            }
             unset($rate['manual'][$hash]);
             rp_partner_atomic_json($rateFile,$rate);
             return array('ok'=>true);
@@ -73,9 +129,14 @@ function rp_db_links($config,$action,$input,$now) {
             !rp_valid_partner_short_url($row['shortenUrl'] ?? null) ||
             rp_partner_landing_check($source,$row['landingUrl'] ?? null) !== 'identifiers_match') throw new RpPartnerFailure('option_unverified');
         $cache['updatedAt'] = gmdate('c',$now);
-        $cache['links'][$id] = array('sourceHash'=>$hash,'shortenUrl'=>$row['shortenUrl'],'landingUrl'=>$row['landingUrl'],
+        $update = array('sourceHash'=>$hash,'shortenUrl'=>$row['shortenUrl'],'landingUrl'=>$row['landingUrl'],
             'status'=>'ready','reason'=>'identifiers_match','validation'=>array('method'=>'landing_identifiers','identifiersPreserved'=>true),
             'updatedAt'=>$cache['updatedAt'],'batchReceipt'=>$ticket);
+        if (($record['status'] ?? '')==='ready' && ($record['sourceHash'] ?? '')!==$hash)
+            $cache['preissued'][$id][$hash]=$update;
+        else $cache['links'][$id]=$update;
+        if (strlen(json_encode($cache,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_PRETTY_PRINT))>31*1024*1024)
+            throw new RpPartnerFailure('cache_capacity');
         rp_partner_atomic_json($file,$cache);
         unset($rate['manual'][$hash]);
         rp_partner_atomic_json($rateFile,$rate);
