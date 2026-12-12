@@ -35,6 +35,17 @@ function renderStage(config, busy) {
     : stage ? `서버 저장 · ${sourceLabels[stage.market]} · ${stageStatus[stage.status]}${typeof stage.message === 'string' && stage.message ? ' · ' + stage.message.slice(0, 160) : ''}` : '';
   return waiting;
 }
+function retrySummary(p) {
+  if (!p) return '';
+  const count = p.deferred ?? p.retryDeferred;
+  const { hidden, ended } = p.excludedReasons || {};
+  const why = { option_busy: '다른 작업 중', option_unverified: '옵션 검증', offer_wait: '반품 확인', url_rejected: '주소 거절', invalid_source: '원본 오류', missing_result: '결과 없음', duplicate_result: '결과 중복', incomplete_result: '응답 누락', used_detail_missing: '반품 조건', link_unverified: '링크 검증', sync_busy: '서버 작업', worker_blocked: '발급 대기', hourly_budget_exhausted: '시간당 한도', api_cooldown: 'API 대기' };
+  const reasons = Object.entries(p.deferredReasons || {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 2)
+    .map(([key, n]) => `${why[key] || '기타'} ${n}`).join(', ');
+  return (Number.isSafeInteger(count) ? ` · 재시도 보류 ${count.toLocaleString()}개${reasons ? ` (${reasons})` : ''}` : '')
+    + (count && p.nextRetryAt > Date.now() ? ` · 재시도 ${stamp(p.nextRetryAt)}부터` : '')
+    + (hidden || ended ? ` · 제외: 숨김 ${hidden || 0} / 마감 ${ended || 0}` : '');
+}
 function renderServer(server, config, locked) {
   const enabled = config.uploadEnabled !== false;
   const status = $('server-status');
@@ -57,7 +68,7 @@ function renderServer(server, config, locked) {
     const auto=server.autoLinks, ap=auto?.progress;
     pipeline.textContent=auto ? '수집 → 서버 저장 · 딥링크는 따로 자동 변환 · '+(auto.running
         ? (ap ? `진행 ${(ap.applied+ap.failed).toLocaleString()}/${ap.total.toLocaleString()}개 · 반영 ${ap.applied.toLocaleString()}개 · ${ap.step||''}` : '준비 중')
-        : '다음 확인 '+(auto.nextAt ? new Date(auto.nextAt).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'}) : '-'))
+        : '다음 확인 '+(auto.nextAt ? new Date(auto.nextAt).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'}) : '-')) + retrySummary(ap || auto.last)
       : '수집 → PC 딥링크 검증 → 업로드 · PC 재시도 대기 '+(server.preflight?.waiting||0)+'개'+
       (p?' | '+sourceLabels[p.source]+' '+p.total+'개 중 재사용 '+p.reuse+'개 · 신규 발급 '+p.issued+'개 · 미통과 '+p.held+'개 '+p.note:'');
   }
@@ -86,6 +97,46 @@ function renderServer(server, config, locked) {
   note.hidden = !locked && enabled && server.configured;
   note.textContent = locked ? '실행 중에는 서버 설정을 바꿀 수 없습니다. 중지한 뒤 변경하세요.' : !enabled ? '꺼져 있어 결과를 내 PC에만 저장합니다. 3개 모두·4·5단계도 서버 없이 진행합니다.' : '서버 설정 전에는 3개 모두·4단계 회차가 시작되지 않습니다. 단독 수집과 수동 가격 점검은 내 PC에 저장합니다.';
 }
+function comparisonLine(market, row) {
+  const n = value => value.toLocaleString('ko-KR');
+  const mode = row.pageOnly ? `페이지 관측 ${n(row.count)} · 누락 판정 안 함` : `${n(row.before)} → ${n(row.count)}`;
+  return `${sourceLabels[market]} · ${stamp(row.at)} · ${row.alert ? '변동 주의 · ' : ''}${mode} · 신규 ${n(row.fresh)}`
+    + (row.legacy ? ` · 마감 전 누락 ${n(row.pending)} · 재등장 ${n(row.reappeared)} (이전 버전)`
+      : ` · 정상 관측 ${n(row.observed)} · 재등장 ${n(row.reappeared)} · 명시 품절 ${n(row.soldOut)}`
+        + (row.pageOnly ? '' : ` · 재확인 대기 ${n(row.pending)} · 장기 미확인 ${n(row.stale)}`)
+        + (market === 'specials' || market === 'goldbox' ? ` · 특가 마감 ${n(row.ended)}` : ''))
+    + (row.trimmed ? ` · 보관 한도 제외 ${n(row.trimmed)}` : '');
+}
+let comparisonPanel, comparisonKey;
+function renderCoverage(config, busy) {
+  const groups = stageMarkets.filter(m => state.coverage?.[m]?.length && (config.sourceKey === 'all' || config.sourceKey === m));
+  const key = JSON.stringify([busy, groups.map(m => [m, state.coverage[m][0].runId])]);
+  if (key === comparisonKey) return;
+  comparisonKey = key;
+  if (!groups.length) { if (comparisonPanel) comparisonPanel.hidden = true; return; }
+  if (!comparisonPanel) {
+    comparisonPanel = document.createElement('section');
+    comparisonPanel.id = 'local-coverage';
+    comparisonPanel.className = 'stage-upload';
+    $('fresh-note').after(comparisonPanel);
+  }
+  const make = (tag, text) => { const node = document.createElement(tag); node.textContent = text; return node; };
+  const children = [make('strong', '최근 옵션 비교 · 내 PC')];
+  for (const market of groups) {
+    const [latest, ...past] = state.coverage[market];
+    const line = make('p', comparisonLine(market, latest));
+    if (latest.alert) line.className = 'error';
+    children.push(line);
+    if (busy || !past.length) continue;
+    const details = document.createElement('details');
+    details.append(make('summary', `${sourceLabels[market]} 이전 ${past.length}회 기록`));
+    for (const row of past) details.append(make('p', comparisonLine(market, row)));
+    children.push(details);
+  }
+  if (!busy) children.push(make('small', '상품·아이템·판매 옵션 번호가 모두 같은 경우만 비교합니다. 전체 수집에서 3회 연속 보이지 않으면 장기 미확인으로 표시하며, 품절로 간주하지 않습니다.'));
+  comparisonPanel.hidden = false;
+  comparisonPanel.replaceChildren(...children);
+}
 function renderVersion(value) {
   const version = typeof value === 'string' ? value.trim() : '';
   const title = version ? `ReturnPick Collector v${version}` : 'ReturnPick Collector';
@@ -100,6 +151,7 @@ function render(next) {
   renderVersion(state.appVersion);
   const { config, busy } = state;
   const stageWaiting = renderStage(config, busy);
+  renderCoverage(config, busy);
   const all = config.sourceKey === 'all';
   const saved = all ? null : state.lastResults[config.sourceKey];
   document.querySelectorAll('[data-source]').forEach(button => {

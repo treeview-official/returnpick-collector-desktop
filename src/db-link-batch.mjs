@@ -11,6 +11,20 @@ const offerReasons={stale:'관측 72시간 경과 또는 재확인 필요',price
   stock:'반품 옵션 수 확인 필요',sold_out:'품절',mismatch:'상품·옵션 번호 불일치'};
 const REFRESH_MS=5*60*1000;
 const targetKey=row=>JSON.stringify([row.id,row.revision,row.source]);
+// Only row-specific outcomes get a local retry window. Server pacing, 429 and
+// reservation races (changed/ready/protected) still follow the server's rules.
+const DAY=24*60*60*1000, HALF_HOUR=30*60*1000;
+const retryMs={url_rejected:DAY,invalid_source:DAY,option_unverified:DAY,used_detail_missing:DAY,link_unverified:DAY,
+  missing_result:HALF_HOUR,duplicate_result:HALF_HOUR,incomplete_result:HALF_HOUR,offer_wait:HALF_HOUR,option_busy:15*60*1000};
+const waiting=(w,now)=>w?.stage==='error' && Object.hasOwn(retryMs,w.reason) && Number.isSafeInteger(w.retryAt) && w.retryAt>now;
+// Explicit booleans only: older servers omit all three hints.
+const priority=r=>Number(r.visible!==true)+Number(r.priced!==true);
+function matchesWork(w,row) {
+  if(row.status==='ready'||row.partner) return false;
+  if(w.stage==='staged') return w.revision===row.revision && w.result?.originalUrl===row.source;
+  if(w.reason==='offer_wait' && !w.offerVerified && row.offerCheck==='verified') return false;
+  return w.target===targetKey(row);
+}
 export class DbLinkBatch {
   constructor(profile,{now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}) {
     this.now=now;
@@ -58,16 +72,18 @@ export class DbLinkBatch {
   async download(relay,finished) {
     const data=await relay('download',{});
     if(!Array.isArray(data.rows)||!Number.isSafeInteger(data.at)) throw Error('DB 목록을 확인할 수 없습니다.');
-    // Retain matching staged uploads, including temporarily absent rows.
-    const nextWork=Object.fromEntries(Object.entries(this.work).filter(([,w])=>w.stage==='staged'));
+    // Preserve staged uploads and unexpired holds even through a temporary
+    // absence. Only staged uploads should create a 'removed' catalogue row.
+    const now=this.now();
+    const nextWork=Object.fromEntries(Object.entries(this.work).filter(([,w])=>w.stage==='staged'||waiting(w,now)));
     for(const row of data.rows) {
       const w=nextWork[row.id];
       const prior=finished?.get(targetKey(row));
-      if(prior && !w && !row.partner && !row.protected && ['pending','needs_review'].includes(row.status)) nextWork[row.id]=prior;
-      if(w && (row.status==='ready'||row.partner||w.revision!==row.revision||w.result?.originalUrl!==row.source)) delete nextWork[row.id];
+      if(w && !matchesWork(w,row)) delete nextWork[row.id];
+      if(prior && !nextWork[row.id] && !row.partner && !row.protected && ['pending','needs_review'].includes(row.status)) nextWork[row.id]=prior;
     }
     const present=new Set(data.rows.map(row=>row.id));
-    const rows=data.rows.concat(this.data.rows.filter(row=>nextWork[row.id]&&!present.has(row.id))
+    const rows=data.rows.concat(this.data.rows.filter(row=>nextWork[row.id]?.stage==='staged'&&!present.has(row.id))
       .map(row=>({...row,status:'removed',protected:false})));
     writeJson(this.snapshotFile,{at:data.at,rows});
     writeJson(this.workFile,nextWork);
@@ -75,23 +91,48 @@ export class DbLinkBatch {
   }
   targets(selected,convertOnly,finished) {
     const list=this.view().rows.filter(r=>(!selected||selected.has(r.id)) && r.eligible);
-    const unique=[...new Map(list.map(r=>[r.id,r])).values()].filter(r=>!finished?.has(targetKey(r)));
-    // Finish the durable upload queue first. Give never-issued options priority over past reviews.
+    // Only fillAll has a run-wide finished map. Manual selection bypasses
+    // catalogue hints and retry windows, but never eligibility or validation.
+    const auto=!!finished,now=this.now();
+    const summary={deferred:0,deferredReasons:{},nextRetryAt:0,excludedReasons:{}};
+    const unique=[...new Map(list.map(r=>[r.id,r])).values()].filter(r=>{
+      if(!auto) return true;
+      const key=targetKey(r);
+      if(finished.has(key)) return false;
+      const excluded=r.ended===true?'ended':r.visible===false?'hidden':null;
+      if(excluded) {
+        summary.excludedReasons[excluded]=(summary.excludedReasons[excluded]||0)+1;
+        return false;
+      }
+      const w=this.work[r.id];
+      if(!waiting(w,now)||w.target!==key) return true;
+      summary.deferred++;
+      summary.deferredReasons[w.reason]=(summary.deferredReasons[w.reason]||0)+1;
+      summary.nextRetryAt=Math.min(summary.nextRetryAt||w.retryAt,w.retryAt);
+      return false;
+    });
+    // Drain the durable upload queue before issuing any new links.
     const staged=convertOnly?[]:unique.filter(r=>r.stage==='staged');
-    // Never-issued options first; then deals that rotate or end soon (goldbox, specials, Fresh) before returns,
+    // Within each visibility/price tier: never-issued options first; then deals (goldbox, specials, Fresh) before returns,
     // and returns whose offer is currently verified before the rest. Stable sort keeps the catalogue order.
     const rank=r=>({goldbox:0,specials:1,rocketfresh:2}[r.market] ?? (r.offerCheck==='verified'?3:4));
-    const todo=unique.filter(r=>r.stage!=='staged').sort((a,b)=>Number(a.status==='needs_review')-Number(b.status==='needs_review')||rank(a)-rank(b));
-    return {staged,todo};
+    const todo=unique.filter(r=>r.stage!=='staged').sort((a,b)=>(auto?priority(a)-priority(b):0)||
+      Number(a.status==='needs_review')-Number(b.status==='needs_review')||rank(a)-rank(b));
+    return {staged,todo,summary};
   }
   async fill(ids,relay,keys,issue,convertOnly=false,refresh=false) {
     const selected=ids===null?null:new Set(ids);
-    // Terminal outcomes are scoped to this run. A changed revision or source is a new target.
+    // Never replay completed targets within this run, even if a retry window expires.
     const finished=refresh?new Map():null;
     const stats=this.progress={total:0,applied:0,converted:0,calls:0,convertOnly,refreshes:0,
       skipped:0,failed:0,skipReasons:{},holdReasons:{},waitUntil:0,step:'기존 발급 결과 확인'};
     const hold=(row,code,note,skip=false)=>{
-      this.work[row.id]={stage:'error',reason:code,note};
+      const work=this.work[row.id]={stage:'error',reason:code,note};
+      if(Object.hasOwn(retryMs,code)) {
+        work.target=targetKey(row);
+        work.retryAt=this.now()+retryMs[code];
+        if(code==='offer_wait') work.offerVerified=row.offerCheck==='verified';
+      }
       finished?.set(targetKey(row),this.work[row.id]);
       const counts=skip?stats.skipReasons:stats.holdReasons;
       counts[code]=(counts[code]||0)+1;
@@ -117,7 +158,9 @@ export class DbLinkBatch {
     let nextAt=0,refreshAt=Infinity,groups=[],retries=[];
     const plan=async()=>{
       refreshAt=refresh?this.now()+REFRESH_MS:Infinity;
-      const {staged,todo}=this.targets(selected,convertOnly,finished);
+      const {staged,todo,summary}=this.targets(selected,convertOnly,finished);
+      // Snapshot counts, not additional failures or repeated skips on every refresh.
+      Object.assign(stats,summary);
       stats.total=stats.applied+stats.failed+stats.skipped+staged.length+todo.length;
       // Preserve the boundaries of 400 splits and 429 retries, but never retry obsolete rows.
       const pending=new Map(todo.map(row=>[targetKey(row),row]));

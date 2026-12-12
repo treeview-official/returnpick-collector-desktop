@@ -7,7 +7,7 @@ import * as returns from './engine/browser.mjs';
 import * as goldbox from './engine/goldbox.mjs';
 import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
-import { recordCoverage } from './coverage-watch.mjs';
+import { recordCoverage, coverageHistory } from './coverage-watch.mjs';
 import { LinkQueue } from './link-queue.mjs';
 import { ServerSync } from './sync.mjs';
 import { runPartnerWork, validKeys,partnerRelay } from './partner-worker.mjs';
@@ -137,6 +137,16 @@ export function activeAccessCooldown({ profile, gateFile = null, engine = null, 
   return found.sort((a, b) => b.until - a.until)[0] || null;
 }
 
+const retryReasons = ['option_busy', 'option_unverified', 'sync_busy', 'worker_blocked', 'offer_wait', 'hourly_budget_exhausted', 'api_cooldown', 'url_rejected', 'invalid_source', 'missing_result', 'duplicate_result', 'incomplete_result', 'used_detail_missing', 'link_unverified', 'unknown'];
+function linkProgress(p) {
+  if (!p) return null;
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const counts = (obj, keys) => Object.fromEntries(keys.filter(key => count(obj?.[key])).map(key => [key, obj[key]]));
+  return { ...counts(p, ['total', 'applied', 'failed', 'calls', 'waitUntil', 'retryDeferred', 'deferred', 'nextRetryAt']),
+    step: typeof p.step === 'string' ? p.step.slice(0, 120) : '',
+    deferredReasons: counts(p.deferredReasons, retryReasons), excludedReasons: counts(p.excludedReasons, ['hidden', 'ended']) };
+}
+
 export class Collector extends EventEmitter {
   constructor(profile, outputDir, version = '') {
     super();
@@ -153,7 +163,9 @@ export class Collector extends EventEmitter {
       this.partnerKeys = JSON.parse(safeStorage.decryptString(fs.readFileSync(this.partnerKeyFile)));
     } catch { this.partnerKeys = null; }
     this.state = { phase: 'idle', count: 0, actions: 0, lastAction: '수집할 목록을 선택하고 시작해주세요.', logs: [], nextRunAt: null, lastResults: {}, currentSource: null, stageUpload: null, stageHistory: {} };
+    this.coverage = {};
     for (const source of COLLECTABLE) {
+      this.coverage[source] = coverageHistory(profile, source);
       const saved = readJson(this.checkpoint(source));
       if (saved) this.state.lastResults[source] = this.summary(saved);
     }
@@ -215,9 +227,12 @@ export class Collector extends EventEmitter {
     this.autoLinks = (async () => {
       try {
         await this.dbLinkAction('fillAll', null);
-        const p = this.dbLinks.progress;
-        const note = p ? `딥링크 자동 변환 · 대상 ${p.total}개 · 반영 ${p.applied}개 · 보류 ${p.failed}개 · 호출 ${p.calls}회` : null;
-        if (note && (p.applied || p.failed || p.calls)) this.log(note);
+        const p = this.lastLinkProgress = linkProgress(this.dbLinks.progress);
+        const retry = p?.deferred ?? p?.retryDeferred;
+        const excluded = (p?.excludedReasons.hidden || 0) + (p?.excludedReasons.ended || 0);
+        const note = p ? `딥링크 자동 변환 · 대상 ${p.total}개 · 반영 ${p.applied}개 · 보류 ${p.failed}개 · 호출 ${p.calls}회`
+          + (retry != null ? ` · 재시도 보류 ${retry}개` : '') + (excluded ? ` · 숨김·마감 제외 ${excluded}개` : '') : null;
+        if (note && (p.applied || p.failed || p.calls || retry || excluded)) this.log(note);
         this.lastAutoLinksNote = null;
       } catch (error) {
         if (this.lastAutoLinksNote !== error.message) this.log('딥링크 자동 변환 대기: ' + error.message);
@@ -234,11 +249,20 @@ export class Collector extends EventEmitter {
     if (!this.sync.configured()) throw Error('서버 자동 저장 연결을 먼저 설정해주세요.');
     return this.dbLinks.run(action,ids,partnerRelay({serverUrl:this.config.serverUrl,token:this.token},this.partnerKeys),this.partnerKeys);
   }
+  rememberCoverage(source, data) {
+    try {
+      const result = recordCoverage(this.profile, source, data);
+      if (!result) return;
+      this.coverage[source] = result.history;
+      this.log(result.message);
+    } catch (error) { this.log(`목록 수집 범위 기록 실패: ${error.message}`); }
+  }
   snapshot() {
-    const p = this.autoLinks ? this.dbLinks.progress : null;
     const autoLinks = this.config.linkPreflight ? null : { running: !!this.autoLinks, nextAt: this.autoLinks ? null : this.nextAutoLinksAt,
-      progress: p ? { total: p.total, applied: p.applied, failed: p.failed, calls: p.calls, step: p.step, waitUntil: p.waitUntil } : null };
-    return { ...this.state, appVersion: this.version, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), autoLinks, tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys), freshSupported: this.sync.capabilities.includes(FRESH_KIND) } };
+      progress: this.autoLinks ? linkProgress(this.dbLinks.progress) : null, last: this.autoLinks ? null : this.lastLinkProgress };
+    const coverage = Object.fromEntries(Object.entries(this.coverage).filter(([, rows]) => rows.length)
+      .map(([market, rows]) => [market, rows.slice(0, this.running ? 1 : 8)]));
+    return { ...this.state, coverage, appVersion: this.version, config: { ...this.config }, outputDir: this.outputDir, busy: !!this.running, server: { ...this.sync.status(), autoLinks, tokenSet: !!this.token, partnerKeysSet:validKeys(this.partnerKeys), freshSupported: this.sync.capabilities.includes(FRESH_KIND) } };
   }
   freshGateFile() { return path.join(this.profile, 'checkpoints', 'rocketfresh-gate.json'); }
   // Bounded, secret-free status for the renderer: only the cooldown end and a short reason code.
@@ -470,6 +494,7 @@ export class Collector extends EventEmitter {
           const count = products === data.productCount ? products : 0;
           outcome = { disposition: count ? 'local' : 'empty', files: [], count, partial: !FRESH_NORMAL_STOPS.has(data.stopReason) };
           const block = freshAccessBlock(data, failure);
+          if (!block && !failure && !this.stopRequested && FRESH_NORMAL_STOPS.has(data.stopReason)) this.rememberCoverage(source, data);
           if (block) {
             this.recordFreshBlock(engine, gateFile, block);
             outcome.accessBlocked = block; outcome.partial = true;
@@ -739,10 +764,7 @@ export class Collector extends EventEmitter {
             }
           } catch (error) { this.log(`목록 접근 기록 실패: ${error.message}`); }
           const folder = saveExport(this.outputDir, source, data);
-          try {
-            const coverage = await recordCoverage(this.profile, source, data);
-            if (coverage?.message) this.log(coverage.message);
-          } catch (error) { this.log(`목록 수집 범위 기록 실패: ${error.message}`); }
+          if (!failure && !this.stopRequested && !access) this.rememberCoverage(source, data);
           this.state.lastResults[source] = this.summary(data);
           this.state.count = data.productCount;
           this.state.phase = this.stopRequested ? 'stopping' : 'running';
