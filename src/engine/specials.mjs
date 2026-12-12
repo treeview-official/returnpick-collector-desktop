@@ -214,11 +214,16 @@ export async function step(job, limit = 1) {
     await job.page.mouse.wheel(0, Math.min(job.config.scrollPixels, Math.floor(before.viewport * .8)));
     await wait(job); await drain(job); await captureDom(job);
     const after = await measure(job);
-    const stable = after.top + after.viewport >= after.height - 12 && Math.abs(after.height - before.height) < 4 && Math.abs(after.top - before.top) < 4 && count === record.keys.size && responses === record.responses;
+    const stable = !job.page.pendingPromotions?.() && after.top + after.viewport >= after.height - 12 && Math.abs(after.height - before.height) < 4 && Math.abs(after.top - before.top) < 4 && count === record.keys.size && responses === record.responses;
     record.bottomStableRounds = stable ? record.bottomStableRounds + 1 : 0;
     record.scrollActions++; job.actions++;
     job.lastAction = `${record.name} · ${record.keys.size}개 · 바닥 확인 ${record.bottomStableRounds}/${job.config.bottomStableRounds} · 완료 ${[...job.tabs.values()].filter(t => t.complete).length}/${job.tabOrder.length}탭`;
     if (record.bottomStableRounds >= job.config.bottomStableRounds) {
+      // Give delayed listing requests a final chance to arrive before switching tabs.
+      await wait(job); await drain(job);
+      if (job.page.pendingPromotions?.() || record.responses !== responses || record.keys.size !== count) {
+        record.bottomStableRounds = 0; checkpoint(job); continue;
+      }
       if (record.invalidRows || job.networkErrors || !record.responses || record.keys.size < record.domCards) fail(job, 'listing_coverage_not_verified');
       else { record.complete = true; record.completedAt = new Date().toISOString(); }
     }

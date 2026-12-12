@@ -55,6 +55,12 @@ export function sourceOption(product) {
   return out.href;
 }
 
+// Scheduling hint only. Never infer a price from a coupon, grade or different option.
+export function missingReturnSource(product) {
+  if (!product || (product.sourceKey ?? 'returns') !== 'returns' || product.soldOut === true || price(product.usedLowestPrice) !== null) return null;
+  try { return sourceOption(product); } catch { return null; }
+}
+
 /** Self-contained (no closure references) so it can be serialised with page.evaluate(inspectDocument, arg).
  *  arg: { profile?, document?, url?, now? } — document/url/now only for offline fixtures. */
 export function inspectDocument(arg) {

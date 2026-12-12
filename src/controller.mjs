@@ -7,12 +7,13 @@ import * as returns from './engine/browser.mjs';
 import * as goldbox from './engine/goldbox.mjs';
 import * as specials from './engine/specials.mjs';
 import { readJson, writeJson, saveExport } from './storage.mjs';
+import { recordCoverage } from './coverage-watch.mjs';
 import { LinkQueue } from './link-queue.mjs';
 import { ServerSync } from './sync.mjs';
 import { runPartnerWork, validKeys,partnerRelay } from './partner-worker.mjs';
 import { DbLinkBatch } from './db-link-batch.mjs';
 import { SOURCES, COLLECTABLE, FRESH, FRESH_KIND, LABELS, defaults, validateSettings, SERVER_KEYS } from './settings.mjs';
-import { runRegisteredCheck, registeredStatus, uploadGate, loadLedger, EXPORT_FOLDER } from './registered-stage.mjs';
+import { accessNotice, runRegisteredCheck, registeredStatus, uploadGate, loadLedger, EXPORT_FOLDER } from './registered-stage.mjs';
 
 export { defaults, validateSettings };
 
@@ -44,7 +45,6 @@ export function freshCooldownUntil(retryAfter, now = Date.now()) {
   if (Number.isNaN(ms) || ms > FRESH_RETRY_MANUAL_MS) return MANUAL_HOLD_UNTIL;
   return now + Math.max(FRESH_BLOCK_MIN_MS, ms ?? 0);
 }
-const holdText = block => block.manual || block.until >= MANUAL_HOLD_UNTIL ? '수동 해제 전까지' : `${new Date(block.until).toISOString()}까지`;
 const untilOf = value => Number.isFinite(value) ? value : typeof value === 'string' ? Date.parse(value) : NaN;
 
 // Access restriction reported by a Fresh run (checkpoint stopReason/cooldown or the thrown error), or null.
@@ -58,7 +58,7 @@ export function freshAccessBlock(data, failure, now = Date.now()) {
   const status = errorStatus ?? (stop?.[1] ? Number(stop[1]) : null);
   const retryAfter = failure?.retryAfter ?? data?.cooldown?.retryAfter ?? null;
   const until = Math.max(freshCooldownUntil(retryAfter, now), Number.isFinite(recorded) ? recorded : 0);
-  const reason = stop ? stop[0] : status ? `blocked_http_${status}` : challenge ? 'blocked_captcha' : String(data?.cooldown?.reason || 'blocked').slice(0, 60);
+  const reason = stop && stop[0] !== 'cooldown_active' ? stop[0] : status ? `blocked_http_${status}` : challenge ? 'blocked_captcha' : String(data?.cooldown?.reason || 'blocked').slice(0, 60);
   return { status, retryAfter: retryAfter == null ? null : String(retryAfter).slice(0, 100), reason, until, manual: until >= MANUAL_HOLD_UNTIL };
 }
 
@@ -117,21 +117,22 @@ export function clearFreshManualHold({ profile, engine, gateFile = path.join(pro
 export function activeAccessCooldown({ profile, gateFile = null, engine = null, checkpointFile = null }, now = Date.now()) {
   const found = [];
   const shared = loadLedger(profile).cooldown;
-  if (shared && shared.until > now) found.push({ until: shared.until, reason: shared.reason || 'registered', origin: 'shared', manual: shared.manual === true || shared.until >= MANUAL_HOLD_UNTIL });
+  if (shared && shared.until > now) found.push({ until: shared.until, reason: shared.reason || 'registered', status: shared.status, origin: 'shared', manual: shared.manual === true || shared.until >= MANUAL_HOLD_UNTIL });
   if (engine?.cooldownStatus && gateFile) {
     try {
       const gate = engine.cooldownStatus(gateFile, now);
       const until = untilOf(gate?.until);
       // active with until:null (manual hold) is never read as free.
       if (gate?.active) found.push(gate.manual === true || !(Number.isFinite(until) && until > now)
-        ? { until: gate.manual === true ? MANUAL_HOLD_UNTIL : now + FRESH_BLOCK_MIN_MS, reason: gate.reason || 'fresh_gate', origin: 'gate', manual: gate.manual === true }
-        : { until, reason: gate.reason || 'fresh_gate', origin: 'gate', manual: false });
+        ? { until: gate.manual === true ? MANUAL_HOLD_UNTIL : now + FRESH_BLOCK_MIN_MS, status: gate.status, reason: gate.reason || 'fresh_gate', origin: 'gate', manual: gate.manual === true }
+        : { until, status: gate.status, reason: gate.reason || 'fresh_gate', origin: 'gate', manual: false });
     } catch { found.push({ until: now + FRESH_BLOCK_MIN_MS, reason: 'gate_unreadable', origin: 'gate', manual: false }); }
   }
   if (checkpointFile) {
     // Dated checkpoint cooldowns only: a manual hold is authoritative in the gate (released by clearCooldown).
-    const until = untilOf(readJson(checkpointFile)?.cooldown?.until);
-    if (Number.isFinite(until) && until > now) found.push({ until, reason: 'fresh_checkpoint', origin: 'checkpoint', manual: false });
+    const saved = readJson(checkpointFile)?.cooldown;
+    const until = untilOf(saved?.until);
+    if (Number.isFinite(until) && until > now) found.push({ until, reason: saved.reason || 'fresh_checkpoint', status: saved.status, origin: 'checkpoint', manual: false });
   }
   return found.sort((a, b) => b.until - a.until)[0] || null;
 }
@@ -244,7 +245,7 @@ export class Collector extends EventEmitter {
   refreshFreshStatus(engine = this.freshEngine) {
     try {
       const active = activeAccessCooldown({ profile: this.profile, gateFile: this.freshGateFile(), engine, checkpointFile: this.checkpoint(FRESH) });
-      this.state.fresh = { cooldown: active ? { until: active.manual ? null : new Date(active.until).toISOString(), manual: active.manual === true, reason: String(active.reason).slice(0, 60) } : null };
+      this.state.fresh = { cooldown: active ? { until: active.manual ? null : new Date(active.until).toISOString(), manual: active.manual === true, reason: String(active.reason).slice(0, 60), notice: accessNotice(active, active.origin === 'shared' ? null : LABELS[FRESH]) } : null };
     } catch { this.state.fresh = { cooldown: null }; }
     return this.state.fresh.cooldown;
   }
@@ -338,17 +339,17 @@ export class Collector extends EventEmitter {
     this.publish();
     return this.snapshot();
   }
-  setStage(market, status, message) {
+  setStage(market, status, message, access = null) {
     const prior = this.state.stageUpload;
-    if (prior?.market === market && prior.status === status && prior.message === message) return;
-    const next = { market, status, message };
+    if (prior?.market === market && prior.status === status && prior.message === message && (prior.access || null) === access) return;
+    const next = { market, status, message, ...(access ? { access } : {}) };
     this.state.stageUpload = next; this.state.stageHistory = { ...this.state.stageHistory, [market]: next };
     this.publish();
   }
-  blockStage(market, message) {
+  blockStage(market, message, access = null) {
     this.state.phase = 'error'; this.state.error = message; this.state.nextRunAt = null;
     this.state.lastAction = `${LABELS[market] || '기존 등록 상품'} 단계 중단`;
-    this.setStage(market, 'blocked', message); this.log(`${this.state.lastAction} · ${message}`);
+    this.setStage(market, 'blocked', message, access); this.log(`${this.state.lastAction} · ${message}`);
     return false;
   }
   failAfterStage(market, message) {
@@ -371,10 +372,9 @@ export class Collector extends EventEmitter {
     catch (error) { this.blockStage(market, `로켓프레시 수집 모듈을 불러오지 못했습니다: ${error.message}`); return { status: 'failed', count: 0 }; }
     const cooldown = this.refreshFreshStatus(modules.engine);
     if (cooldown) {
-      this.state.lastAction = `${LABELS[FRESH]} 접근 제한 대기 · 접속하지 않음`;
-      const when = cooldown.manual ? '수동 해제 전까지' : `${cooldown.until}까지`;
-      this.setStage(market, 'blocked', `쿠팡 접근 제한 대기 중(${when}) · 로켓프레시에 접속하지 않았습니다. 이전 단계 결과는 그대로 보존합니다.`);
-      this.log(`${LABELS[FRESH]} 단계 건너뜀 · 접근 제한 대기 ${when}`);
+      this.state.lastAction = `${LABELS[FRESH]} · ${cooldown.notice}`;
+      this.setStage(market, 'blocked', `${cooldown.notice} · 로켓프레시에 접속하지 않았습니다. 이전 단계 결과는 그대로 보존합니다.`, cooldown.notice);
+      this.log(this.state.lastAction);
       return { status: 'cooldown', count: 0 };
     }
     if (this.config.uploadEnabled && this.sync.configured()) {
@@ -393,25 +393,27 @@ export class Collector extends EventEmitter {
     if (this.stopRequested) { await this.confirmStage(market, { files: [] }); return { status: 'stopped', count: 0 }; }
     const outcome = await this.runFresh(resume, modules);
     const count = Number.isSafeInteger(outcome?.count) ? outcome.count : 0;
-    this.refreshFreshStatus(modules.engine);
+    const active = this.refreshFreshStatus(modules.engine);
+    const access = active?.notice || (outcome?.accessBlocked && accessNotice(outcome.accessBlocked, LABELS[FRESH]));
     if (outcome?.cooldownActive) {
-      this.setStage(market, 'blocked', `쿠팡 접근 제한 대기 중 · 로켓프레시에 접속하지 않았습니다.`);
+      this.setStage(market, 'blocked', `${access} · 로켓프레시에 접속하지 않았습니다.`, access);
+      this.log(`${LABELS[FRESH]} · ${access}`);
       return { status: 'cooldown', count: 0 };
     }
     if (this.stopRequested) { await this.confirmStage(market, outcome); return { status: 'stopped', count }; }
     if (outcome?.disposition === 'unsupported') {
       this.setStage(market, 'skipped', `서버 수신 기능(rocketfresh_v1)이 확인되지 않아 ${count}개를 내 PC에만 저장했습니다.`);
-      if (outcome.errorAfterDelivery) { this.blockStage(market, outcome.errorAfterDelivery); return { status: 'failed', count }; }
+      if (outcome.errorAfterDelivery) { this.blockStage(market, outcome.errorAfterDelivery, access); return { status: 'failed', count }; }
       return { status: 'skipped', count };
     }
     // A Fresh run with no rows is never a success, whatever the reason.
     if (outcome?.disposition === 'empty' || (outcome?.disposition !== 'failed' && count < 1)) {
-      this.blockStage(market, outcome?.errorAfterDelivery || '로켓프레시 결과가 0개입니다. 성공으로 처리하지 않고 회차를 멈췄습니다.');
+      this.blockStage(market, outcome?.errorAfterDelivery || '로켓프레시 결과가 0개입니다. 성공으로 처리하지 않고 회차를 멈췄습니다.', access);
       return { status: 'failed', count };
     }
     if (!await this.confirmStage(market, outcome)) return { status: this.stopRequested ? 'stopped' : 'failed', count };
     if (outcome.errorAfterDelivery && outcome.accessBlocked) {
-      this.setStage(market, 'blocked', `${outcome.errorAfterDelivery} 수집한 ${count}개는 저장했고 다음 회차 예약은 유지합니다.`);
+      this.setStage(market, 'blocked', `${outcome.errorAfterDelivery} 수집한 ${count}개는 저장했고 다음 회차 예약은 유지합니다.`, access);
       this.log(`${LABELS[FRESH]} 접근 제한 · ${outcome.errorAfterDelivery} 다음 회차 예약은 유지합니다.`);
       return { status: 'done', count, partial: true, blocked: true };
     }
@@ -471,7 +473,7 @@ export class Collector extends EventEmitter {
           if (block) {
             this.recordFreshBlock(engine, gateFile, block);
             outcome.accessBlocked = block; outcome.partial = true;
-            outcome.errorAfterDelivery = `쿠팡 접근 제한(${block.reason})으로 ${holdText(block)} 로켓프레시·등록 상품 점검 접근을 쉬니다.`;
+            outcome.errorAfterDelivery = `${accessNotice(block, LABELS[FRESH])} · 로켓프레시와 등록 상품 점검을 중단합니다.`;
           } else if (failure) outcome.errorAfterDelivery = `${LABELS[source]} 수집 중단: ${failure.message}`;
           else if (FRESH_FAILED_STOPS.has(data.stopReason)) outcome.errorAfterDelivery = `${LABELS[source]} 목록 확인 실패(${data.stopReason}) · 사이트 구조나 접근 상태를 확인해주세요.`;
           const deliver = this.config.uploadEnabled === true && this.sync.configured();
@@ -481,14 +483,15 @@ export class Collector extends EventEmitter {
           }
           if (outcome.errorAfterDelivery) this.sync.event('error', `${outcome.errorAfterDelivery} (${count}개 부분 저장)`);
         } else if (failure?.code === 'RP_FRESH_COOLDOWN') {
-          outcome = { ...outcome, cooldownActive: true, message: '접근 제한 대기 중' };
+          outcome = { ...outcome, cooldownActive: true, accessBlocked: failure, message: '접근 제한 대기 중' };
           this.state.phase = 'running';
         } else {
           const block = freshAccessBlock(null, failure);
           if (block) {
             this.recordFreshBlock(engine, gateFile, block);
-            outcome = { ...outcome, accessBlocked: block, errorAfterDelivery: `쿠팡 접근 제한(${block.reason})으로 ${holdText(block)} 로켓프레시·등록 상품 점검 접근을 쉬니다.` };
+            outcome = { ...outcome, accessBlocked: block, errorAfterDelivery: `${accessNotice(block, LABELS[FRESH])} · 로켓프레시와 등록 상품 점검을 중단합니다.` };
             outcome.message = outcome.errorAfterDelivery;
+            outcome.access = accessNotice(block, LABELS[FRESH]);
           }
           this.state.phase = this.stopRequested ? 'partial' : 'error';
           this.state.lastAction = '로켓프레시 목록을 열지 못했습니다. 접근 상태와 인터넷 연결을 확인해주세요.';
@@ -511,7 +514,7 @@ export class Collector extends EventEmitter {
   recordFreshBlock(engine, gateFile, block) {
     try { recordSharedCooldown(this.profile, block); } catch (error) { this.log(`접근 제한 기록 실패: ${error.message}`); }
     try { engine?.recordBlock?.(gateFile, { status: block.status, retryAfter: block.retryAfter, reason: block.reason }); } catch {}
-    this.log(`${LABELS[FRESH]} 접근 제한 감지(${block.reason}) · ${holdText(block)} 쿠팡 접근을 쉬는 중`);
+    this.log(accessNotice(block, LABELS[FRESH]));
     try { this.state.registered = registeredStatus(this.profile); } catch {}
   }
   async confirmStage(market, outcome) {
@@ -523,7 +526,7 @@ export class Collector extends EventEmitter {
       return false;
     };
     if (this.stopRequested) return stopped();
-    if (!outcome || outcome.disposition === 'failed') return this.blockStage(market, outcome?.message || '로컬 저장 또는 전송 준비에 실패했습니다.');
+    if (!outcome || outcome.disposition === 'failed') return this.blockStage(market, outcome?.message || '로컬 저장 또는 전송 준비에 실패했습니다.', outcome?.access);
     if (outcome.disposition === 'local') { this.setStage(market, 'local', outcome.message || 'PC에만 저장했습니다. 서버에 보내지 않았습니다.'); return true; }
     if (!files.length) { this.setStage(market, 'empty', outcome.message || '보낼 수 있는 결과가 없습니다.'); return true; }
     this.state.phase = 'running'; this.state.lastAction = `${LABELS[market] || '기존 등록 상품'} · DB 저장 확인 대기`;
@@ -566,10 +569,10 @@ export class Collector extends EventEmitter {
         market = source; this.state.currentSource = source; this.state.stageUpload = null;
         const hold = resume ? null : listAccessHold(this.profile, source);
         if (hold) {
-          const until = new Date(hold.until).toISOString();
-          partial = true; results.push(`${LABELS[source]} 접근 제한 대기`);
-          this.setStage(source, 'skipped', `쿠팡 목록 접근 제한(HTTP ${hold.status}) 대기 중 · ${until}까지 이 목록에 접속하지 않습니다.`);
-          this.log(`${LABELS[source]} 건너뜀 · 목록 접근 제한 대기 ${until}까지`);
+          const access = accessNotice(hold, '목록');
+          partial = true; results.push(`${LABELS[source]} ${access}`);
+          this.setStage(source, 'skipped', `${access} · 이 목록에 접속하지 않습니다.`, access);
+          this.log(`${LABELS[source]} 건너뜀 · 목록 ${access}`);
           continue;
         }
         this.state.phase = 'running'; this.state.count = 0; this.state.actions = 0;
@@ -579,6 +582,11 @@ export class Collector extends EventEmitter {
         total += count; partial ||= outcome?.partial === true;
         results.push(`${LABELS[source]} ${count}개${outcome?.partial ? '(부분)' : ''}`);
         if (!await this.confirmStage(source, outcome)) { this.state.count = total; return; }
+        if (outcome?.access) {
+          partial = true;
+          const receipt = this.state.stageHistory[source];
+          this.setStage(source, receipt.status, `${outcome.access} · ${receipt.message}`, outcome.access);
+        }
         if (outcome?.errorAfterDelivery) { this.state.count = total; this.failAfterStage(source, outcome.errorAfterDelivery); return; }
       }
       let registered = null;
@@ -653,12 +661,13 @@ export class Collector extends EventEmitter {
       if (!await this.confirmStage('registered', outcome)) return summary;
       if (storageIssue) { this.blockStage('registered', '가격 점검 배치 일부의 저장 또는 전송 준비에 실패했습니다.'); return summary; }
       if (summary.blocked || (summary.errors && !verified && !summary.offerVerified)) {
-        const message = summary.blocked ? `접근 제한으로 ${summary.cooldownUntil}까지 가격 점검을 쉽니다.` : '기존 상품 가격 점검을 마치지 못했습니다. 점검 기록을 확인해주세요.';
+        const message = summary.blocked ? summary.access : '기존 상품 가격 점검을 마치지 못했습니다. 점검 기록을 확인해주세요.';
         if (summary.blocked) {
           // The shared cooldown keeps stages 4-5 away from product pages; list stages 1-3 continue next round.
           const next = this.state.nextRunAt;
-          this.setStage('registered', 'blocked', `${message} 다음 회차 예약은 유지합니다.`);
-          this.log(`기존 등록 상품 단계 접근 제한 · ${message} 다음 회차 예약은 유지합니다.`);
+          const detail = next ? `${message} · 다음 회차 예약은 유지합니다.` : message;
+          this.setStage('registered', 'blocked', detail, message);
+          this.log(`기존 등록 상품 단계 · ${detail}`);
           if (trigger === 'manual') { this.state.phase = 'partial'; this.state.lastAction = `등록 링크 가격 점검 · ${message}`; }
           this.state.nextRunAt = next;
           return summary;
@@ -675,6 +684,7 @@ export class Collector extends EventEmitter {
     } finally {
       if (blocker !== null && powerSaveBlocker.isStarted(blocker)) powerSaveBlocker.stop(blocker);
       try { this.state.registered = registeredStatus(this.profile); } catch {}
+      this.refreshFreshStatus();
       this.state.currentSource = null;
       this.publish();
     }
@@ -720,11 +730,19 @@ export class Collector extends EventEmitter {
           data.sourceKey = source;
           if (failure) { data.errors ||= []; data.errors.push(failure.message); }
           writeJson(checkpointFile, data);
+          let access = null;
           try {
             const hold = noteListAccess(this.profile, source, data);
-            if (hold && hold.at >= Date.now() - 5000) this.log(`${LABELS[source]} 목록 접근 제한(HTTP ${hold.status}) · ${hold.hours}시간 동안 이 목록을 열지 않습니다(${new Date(hold.until).toISOString()}까지).`);
+            if (hold?.until > Date.now()) {
+              access = accessNotice(hold, '목록');
+              this.log(`${LABELS[source]} · ${access}`);
+            }
           } catch (error) { this.log(`목록 접근 기록 실패: ${error.message}`); }
           const folder = saveExport(this.outputDir, source, data);
+          try {
+            const coverage = await recordCoverage(this.profile, source, data);
+            if (coverage?.message) this.log(coverage.message);
+          } catch (error) { this.log(`목록 수집 범위 기록 실패: ${error.message}`); }
           this.state.lastResults[source] = this.summary(data);
           this.state.count = data.productCount;
           this.state.phase = this.stopRequested ? 'stopping' : 'running';
@@ -732,7 +750,7 @@ export class Collector extends EventEmitter {
           this.state.lastFolder = folder;
           this.log(`${this.state.lastAction} · JSON / CSV 저장 완료`);
           // Return only this export's durable outbox handle. cycle() waits for this file, not a global flush.
-          outcome = { disposition: data.productCount ? 'local' : 'empty', files: [], count: data.productCount, partial: !data.collectionComplete };
+          outcome = { disposition: data.productCount ? 'local' : 'empty', files: [], count: data.productCount, partial: !data.collectionComplete, access };
           if (failure) outcome.errorAfterDelivery = `${LABELS[source]} 수집 중단: ${failure.message}`;
           if (this.sync.configured() && data.productCount > 0) {
             outcome.files = [this.sync.enqueue(source, data)]; outcome.disposition = 'queued';

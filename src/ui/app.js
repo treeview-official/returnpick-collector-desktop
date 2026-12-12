@@ -23,7 +23,7 @@ function renderStage(config, busy) {
     const off = ((market === 'registered' && !fourth) || (market === 'rocketfresh' && !fifth)) && !current && !rec;
     item.dataset.state = rec ? rec.status : current ? 'running' : off ? 'off' : '';
     if (current) item.setAttribute('aria-current', 'step'); else item.removeAttribute('aria-current');
-    item.lastElementChild.textContent = rec ? stageStatus[rec.status] : current ? (market === 'registered' ? '점검 중' : '수집 중') : off ? '꺼짐' : '';
+    item.lastElementChild.textContent = rec ? (rec.access || stageStatus[rec.status]) : current ? (market === 'registered' ? '점검 중' : '수집 중') : off ? '꺼짐' : '';
   });
   const caption = $('stage-caption');
   caption.textContent = busy || waiting ? '진행 중인 회차' : (any ? '지난 회차 결과' : '') + (state.nextRunAt ? `${any ? ' · ' : ''}다음 수집 ${time(state.nextRunAt)} 예약` : '');
@@ -31,7 +31,8 @@ function renderStage(config, busy) {
   const line = $('stage-upload');
   line.hidden = !stage;
   line.dataset.status = stage?.status || '';
-  line.textContent = stage ? `서버 저장 · ${sourceLabels[stage.market]} · ${stageStatus[stage.status]}${typeof stage.message === 'string' && stage.message ? ' · ' + stage.message.slice(0, 160) : ''}` : '';
+  line.textContent = stage?.access ? `${sourceLabels[stage.market]} · ${stage.message}`
+    : stage ? `서버 저장 · ${sourceLabels[stage.market]} · ${stageStatus[stage.status]}${typeof stage.message === 'string' && stage.message ? ' · ' + stage.message.slice(0, 160) : ''}` : '';
   return waiting;
 }
 function renderServer(server, config, locked) {
@@ -110,7 +111,8 @@ function render(next) {
   $('check-registered-prices').checked = config.checkRegisteredPrices === true;
   $('collect-rocketfresh').checked = config.collectRocketFresh === true;
   for (const id of ['all', 'repeat', 'interval', 'pause', 'choose', 'check-registered-prices', 'collect-rocketfresh']) $(id).disabled = busy || stageWaiting;
-  $('status').textContent = (labels[state.phase] || state.phase) + (busy && state.currentSource && sourceLabels[state.currentSource] ? ` · ${sourceLabels[state.currentSource]}` : '');
+  const accessError = state.phase === 'error' && state.stageUpload?.access;
+  $('status').textContent = (accessError ? '접근 제한 대기' : labels[state.phase] || state.phase) + (busy && state.currentSource && sourceLabels[state.currentSource] ? ` · ${sourceLabels[state.currentSource]}` : '');
   $('status').className = 'status ' + state.phase;
   $('action').textContent = state.lastAction;
   $('count').textContent = (state.phase === 'idle' ? (all ? Object.values(state.lastResults).reduce((sum, r) => sum + (r?.count || 0), 0) : saved?.count || 0) : state.count).toLocaleString();
@@ -120,12 +122,12 @@ function render(next) {
   const check = state.registered?.lastRun;
   const note = $('registered-summary');
   note.hidden = !check;
-  if (check) note.textContent = `최근 등록 링크 점검 · 가격 변경 ${check.changed || 0} · 동일 ${check.confirmed || 0} · 옵션 표시가만 확인 ${check.offerVerified || 0} · 건너뜀 ${check.skipped || 0} · 오류 ${check.errors || 0}`;
+  if (check) note.textContent = `최근 등록 링크 점검 · 가격 변경 ${check.changed || 0} · 동일 ${check.confirmed || 0} · 옵션 표시가만 확인 ${check.offerVerified || 0} · 미확인 ${check.skipped || 0} · 오류 ${check.errors || 0}${check.access ? ' · ' + check.access : ''}`;
   // Fresh stage notes: shared Coupang access cooldown and a connected server without rocketfresh_v1.
   const freshNote = $('fresh-note'), cooldown = state.fresh?.cooldown, cooldownUntil = cooldown?.until;
   const unsupported = freshEnabled(config) && config.uploadEnabled !== false && state.server.configured && state.server.lastPollAt && !state.server.freshSupported;
-  freshNote.textContent = cooldown?.manual === true ? '쿠팡 접근 제한 수동 보류 · 담당자가 해제할 때까지 로켓프레시·등록 상품 점검에 접속하지 않습니다.'
-    : cooldownUntil && Date.parse(cooldownUntil) > Date.now() ? `쿠팡 접근 제한 대기 · ${stamp(cooldownUntil)}까지 로켓프레시·등록 상품 점검에 접속하지 않습니다.`
+  freshNote.textContent = cooldown?.manual === true || (cooldownUntil && Date.parse(cooldownUntil) > Date.now())
+    ? `${cooldown.notice} · 로켓프레시와 등록 상품 점검을 쉽니다.`
     : unsupported ? '연결된 서버가 로켓프레시 수신(rocketfresh_v1)을 지원하지 않아 5단계는 건너뜁니다. 1~4단계는 그대로 진행합니다.' : '';
   freshNote.hidden = !freshNote.textContent;
   $('activity').classList.toggle('active', busy);

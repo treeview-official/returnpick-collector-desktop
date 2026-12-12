@@ -70,6 +70,7 @@ export class ElectronPage extends EventEmitter {
     });
     wc.debugger.attach('1.3');
     const requests = new Map(), promotionRequests = new Map();
+    this.pendingPromotions = () => promotionRequests.size;
     const promotionListing = url => /^https:\/\/www\.coupang\.com\/np\/omp\/api\/getPromotion(?:\?|$)/.test(url);
     wc.debugger.on('message', async (_event, method, data) => {
       if (method === 'Network.requestWillBeSent' && promotionListing(data.request.url)) {

@@ -10,6 +10,7 @@
 // - Accepted observations are written as separate partial batches; normal market exports are never touched.
 // - A failed check never produces a row, so stored prices and observedAt stay as they were.
 import fs from 'node:fs';
+import { missingReturnSource } from './registered-price.mjs';
 import path from 'node:path';
 import { readJson, writeJson } from './storage.mjs';
 import { SOURCE_URL as RETURNS_URL } from './engine/browser.mjs';
@@ -182,10 +183,27 @@ function saveState(profile, ledger) {
   writeJson(path.join(stateDir(profile), 'state.json'), { version: 1, marketCursor: ledger.marketCursor, cooldown: ledger.cooldown, lastRun: ledger.lastRun });
 }
 
+// Keep machine dates unchanged. All operator-facing access holds use the same explicit zone,
+// including the persisted stage-4 report and holds originating from Fresh.
+const kst = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul', dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' });
+export function accessNotice(block, scope = null) {
+  const reason = String(block.reason || '');
+  const origin = scope || (reason.startsWith('catalogue_') ? '등록 목록' : /^(rocketfresh_|fresh_|blocked_|gate_)/.test(reason) ? '로켓프레시' : '상품 상세');
+  const status = Number(reason.match(/_(401|403|429)$/)?.[1] || block.status);
+  const cause = ({ 401: 'HTTP 401 인증 필요', 403: 'HTTP 403 접근 거부', 429: 'HTTP 429 요청 한도' })[status]
+    || (/captcha|challenge/.test(reason) ? '보안 확인 요청' : reason === 'navigation_blocked' ? '허용되지 않은 이동'
+      : reason === 'gate_unreadable' ? '제한 기록 읽기 실패' : reason === 'login_required' ? '로그인 필요'
+      : reason === 'no_document' ? '문서 확인 실패' : '접근 제한 기록');
+  const until = typeof block.until === 'number' ? block.until : Date.parse(block.until);
+  const when = block.manual || until >= Date.UTC(9999, 11, 31) ? '수동 해제 전까지'
+    : Number.isFinite(until) ? `${kst.format(until)}(한국시간)까지` : '종료 시각 미확인';
+  return `접근 제한 대기 · ${origin} ${cause} · ${when}`;
+}
+
 // Small status object for the UI / snapshot (bounded size).
 export function registeredStatus(profile, now = Date.now()) {
   const ledger = loadLedger(profile);
-  const cooldown = ledger.cooldown && ledger.cooldown.until > now ? { until: new Date(ledger.cooldown.until).toISOString(), reason: ledger.cooldown.reason } : null;
+  const cooldown = ledger.cooldown && ledger.cooldown.until > now ? { until: new Date(ledger.cooldown.until).toISOString(), reason: ledger.cooldown.reason, notice: accessNotice(ledger.cooldown) } : null;
   return { cooldown, lastRun: ledger.lastRun };
 }
 
@@ -212,9 +230,24 @@ export function selectOptions(options, ledger, limit = MAX_OPTIONS_PER_ROUND) {
     const groups = new Map();
     for (const option of options.filter(item => item.market === market).sort((a, b) => a.index - b.index)) {
       const time = attempt(option);
-      const position = groups.get(time) || 0;
-      rank.set(option.key, position);
-      groups.set(time, position + 1);
+      if (!groups.has(time)) groups.set(time, []);
+      groups.get(time).push(option);
+    }
+    for (const group of groups.values()) {
+      // Break equal-age ties only inside the returns market. Alternate missing and regular
+      // prices so other options keep slots even in a large backlog of new arrivals.
+      if (market === 'returns' && group.length > 1) {
+        const missing = [], regular = [];
+        for (const option of group) {
+          const url = missingReturnSource(option.product);
+          (url && safeSourceUrl(url, option.product) ? missing : regular).push(option);
+        }
+        let position = 0;
+        for (let i = 0; i < Math.max(missing.length, regular.length); i++) {
+          if (missing[i]) rank.set(missing[i].key, position++);
+          if (regular[i]) rank.set(regular[i].key, position++);
+        }
+      } else group.forEach((option, index) => rank.set(option.key, index));
     }
   }
   const turn = option => (MARKETS.indexOf(option.market) - ledger.marketCursor + MARKETS.length) % MARKETS.length;
@@ -355,13 +388,16 @@ export async function runRegisteredCheck({ profile, outputDir, price, openInspec
     const at = now();
     ledger.cooldown = { until: cooldownFor(status, retryAfter, at), reason: why, status: status ?? null, at };
     summary.blocked = true;
+    summary.access = accessNotice(ledger.cooldown);
     summary.cooldownUntil = new Date(ledger.cooldown.until).toISOString();
   };
 
   if (ledger.cooldown?.until > started) {
     summary.cooldownUntil = new Date(ledger.cooldown.until).toISOString();
+    summary.blocked = true;
+    summary.access = accessNotice(ledger.cooldown);
     reason('cooldown');
-    return finish(`접근 제한 대기 중이라 건너뜀 (${summary.cooldownUntil}까지)`);
+    return finish(summary.access);
   }
   if (ledger.cooldown) ledger.cooldown = null;
 
@@ -373,7 +409,7 @@ export async function runRegisteredCheck({ profile, outputDir, price, openInspec
     summary.errors++;
     if (error instanceof AccessError) { startCooldown(error.status, error.retryAfter, `catalogue_${error.status}`); reason('catalogue_blocked'); }
     else reason('catalogue_error');
-    return finish(`등록 목록을 읽지 못했습니다: ${error.message}`);
+    return finish(summary.access || `등록 목록을 읽지 못했습니다: ${error.message}`);
   }
   summary.catalogueOptions = parsed.options.length;
   if (!parsed.options.length) return finish('확인할 등록 옵션이 없습니다.');
@@ -433,7 +469,7 @@ export async function runRegisteredCheck({ profile, outputDir, price, openInspec
       const httpStatus = result?.httpStatus;
       if ([401, 403, 429].includes(httpStatus) || result?.challenge || (blockedNavigation && blockedNavigation.verdict !== 'other_product')) {
         entry.s = 'blocked'; summary.errors++; counts.errors++; reason('blocked');
-        startCooldown(httpStatus ?? null, result?.retryAfter ?? null, httpStatus ? `http_${httpStatus}` : result?.challenge ? 'challenge' : 'navigation_blocked');
+        startCooldown(httpStatus ?? null, result?.retryAfter ?? null, [401, 403, 429].includes(httpStatus) ? `http_${httpStatus}` : result?.challenge ? 'challenge' : 'navigation_blocked');
         break;
       }
       if (blockedNavigation) { entry.s = 'unavailable'; summary.skipped++; counts.skipped++; reason('redirected'); continue; }
@@ -447,7 +483,8 @@ export async function runRegisteredCheck({ profile, outputDir, price, openInspec
       const status = RESULT_STATUSES.includes(evaluation?.status) ? evaluation.status : 'unknown';
       if (status === 'blocked') {
         entry.s = 'blocked'; summary.errors++; counts.errors++; reason('blocked');
-        startCooldown(httpStatus ?? null, result?.retryAfter ?? null, 'challenge');
+        const why = ['login_required', 'no_document', 'off_product_page'].includes(evaluation.reason) ? evaluation.reason : 'challenge';
+        startCooldown(httpStatus ?? null, result?.retryAfter ?? null, why === 'off_product_page' ? 'navigation_blocked' : why);
         break;
       }
       if (status === 'offer_verified') {
@@ -490,7 +527,7 @@ export async function runRegisteredCheck({ profile, outputDir, price, openInspec
     } catch (error) { summary.errors++; reason('save_error'); log(`등록 링크 가격 점검 저장 실패: ${error.message}`); }
   }
   const text = `확인 ${summary.checked} · 변경 ${summary.changed} · 동일 ${summary.confirmed}` +
-    (summary.offerVerified ? ` · 옵션 표시가 확인 ${summary.offerVerified}` : '') + ` · 건너뜀 ${summary.skipped} · 오류 ${summary.errors} · 업로드 대기 ${summary.queued}` +
-    (summary.cancelled ? ' · 중지됨' : '') + (summary.blocked ? ` · 접근 제한으로 ${summary.cooldownUntil}까지 대기` : '');
+    (summary.offerVerified ? ` · 옵션 표시가 확인 ${summary.offerVerified}` : '') + ` · 미확인 ${summary.skipped} · 오류 ${summary.errors} · 업로드 대기 ${summary.queued}` +
+    (summary.cancelled ? ' · 중지됨' : '') + (summary.access ? ` · ${summary.access}` : '');
   return finish(text);
 }
